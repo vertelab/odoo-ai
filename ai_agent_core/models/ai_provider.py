@@ -8,6 +8,9 @@ Smart button: fetch available models with capabilities.
 """
 
 import json, logging, re, time, urllib.request, urllib.error, ssl
+# Modulniva kravs av _PermanentEmbeddingError, som arver
+# requests.ConnectionError (se klassen nedan).
+import requests
 from datetime import timedelta
 from typing import Optional
 
@@ -42,6 +45,19 @@ _CATALOG_CACHE = {}
 _BREAKER_TABLE = {}
 
 
+class _PermanentEmbeddingError(requests.exceptions.ConnectionError):
+    """Embedding-fel som ALDRIG kan lyckas vid omforsok.
+
+    Arver requests.exceptions.ConnectionError MED FLIT -- inte den
+    inbyggda ConnectionError. De tva ar orelaterade klasser (verifierat:
+    issubclass ger False at bada hall), sa `except requests.ConnectionError`
+    i _embedding_post fangar bara den forra. Att arva den inbyggda gjorde
+    att undantaget foll igenom till `except Exception` och retryades.
+
+    FYND 2026-11-02 slog fast att ett fel som inte kan lyckas ska kastas
+    vidare utan retry. Den regeln galler aven HTTP-status -- ett 401 blir
+    inte giltigt av att vanta 1,5 sekund.
+    """
 class AIProvider(models.Model):
     _name = 'ai.provider'
     @api.constrains('api_key')
@@ -1236,6 +1252,21 @@ class AIProvider(models.Model):
         base = (self.base_url or '').rstrip('/')
         return base + '/embeddings' if base else ''
 
+    # HTTP-status som ALDRIG kan lyckas vid omforsok. Samma request ger
+    # samma svar varje gang: en saknad nyckel blir inte plotsligt giltig,
+    # och en okand modell blir inte plotsligt kand.
+    #
+    # Fynd 2026-12-01: ett 401 (virtual_key_required) retryades tre ganger
+    # med backoff. 531 embedding-anrop x 2 misslyckade forsok x 1,5 s =
+    # 814 s, alltsa 13,5 minuter blockerad cron for ett fel som var
+    # konstant fran forsta sekunden. Samma resonemang som FYND 2026-11-02
+    # (ConnectionError/InvalidURL retryas inte) -- det var bara inte
+    # tillampat pa statuskoder.
+    #
+    # Transienta status (408, 429, 5xx) retryas fortfarande: de KAN lyckas
+    # nasta gang.
+    PERMANENT_HTTP_STATUS = frozenset((400, 401, 403, 404, 405, 422))
+
     def _embedding_post(self, url, payload, headers, timeout=None):
         """Utför HTTP-anropet och returnera det tolkade svaret.
 
@@ -1282,9 +1313,17 @@ class AIProvider(models.Model):
                     timeout=per_try,
                 )
                 if resp.status_code != 200:
-                    raise ValueError('HTTP %s: %s' % (
+                    err = ValueError('HTTP %s: %s' % (
                         resp.status_code, resp.text[:200]))
-                return resp.json()
+                    # Permanent fel: kasta vidare direkt, utan retry.
+                    # Se PERMANENT_HTTP_STATUS ovan.
+                    if resp.status_code in self.PERMANENT_HTTP_STATUS:
+                        # Eget undantag som ARVER ConnectionError: den
+                        # kastas redan vidare utan retry nedan (FYND
+                        # 2026-11-02). Ett ValueError hade fastnat i
+                        # `except Exception` och retryats.
+                        raise _PermanentEmbeddingError(str(err)) from err
+                    raise err
             except (requests.ConnectionError,
                     requests.exceptions.InvalidURL) as e:
                 # Ingen anslutning, ingen retry: nästa försök möter samma
