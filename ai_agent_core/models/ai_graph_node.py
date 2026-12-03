@@ -711,8 +711,30 @@ class GraphExecutor(models.Model):
         """
         import re as _re
         # MATCH följt av en nod utan kolon-typ: (n) eller (n {prop: 1})
-        for m in _re.finditer(r'\bMATCH\b(.*?)(?=\bRETURN\b|\bWHERE\b|\bSET\b|\bDELETE\b|\bCREATE\b|$)',
-                              query, _re.I | _re.S):
+        #
+        # FÄLLAN (fixad 2026-12-03): stopplistan saknade MERGE. En fråga som
+        #
+        #     MATCH (source:OdooPartner {id: 1})
+        #     MATCH (target:Company {id: 1})
+        #     MERGE (source)-[:BELONGS_TO]->(target)
+        #
+        # lät regexen fortsätta förbi MERGE in i `(source)-[...]->(target)`,
+        # där noderna med flit är label-lösa (de refererar redan bundna
+        # variabler). Varje kant-skapande avvisades därför som "noder utan
+        # label" — grafen fick noder men inga relationer, och varningen
+        # loggades varje synk.
+        #
+        # MERGE, REMOVE, WITH, UNWIND och CALL avslutar alla ett MATCH-block
+        # på samma sätt som RETURN och WHERE. Stopplistan måste räkna upp
+        # dem, annars läses deras nodmönster som en del av MATCH.
+        _CLAUSE_END = (
+            r'\bRETURN\b|\bWHERE\b|\bSET\b|\bDELETE\b|\bCREATE\b|'
+            r'\bMERGE\b|\bREMOVE\b|\bWITH\b|\bUNWIND\b|\bCALL\b|'
+            r'\bOPTIONAL\b|$'
+        )
+        for m in _re.finditer(
+                r'\bMATCH\b(.*?)(?=' + _CLAUSE_END + ')',
+                query, _re.I | _re.S):
             body = m.group(1)
             for node in _re.finditer(r'\(\s*(\w+)?\s*([^)]*)\)', body):
                 var, rest = node.group(1) or '', node.group(2)
