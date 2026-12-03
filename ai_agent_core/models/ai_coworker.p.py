@@ -5789,7 +5789,14 @@ class AICoworker(models.Model):
         # Bifrost-sessionskorrelation (bifrost-session-lankning): byggs EN gång
         # och läggs på varje AgentConfig nedan. Providern cachas per modell, så
         # identiteten måste följa anropet — inte klienten.
-        bifrost_headers = self._bifrost_session_headers()
+        #
+        # OBS (CR 2026-12-03): sessionen MÅSTE skickas in explicit. Metodens
+        # context-fallback (`_ai_context_id`) sätts bara av kanalvägen
+        # (core/channels.py), så cron, server action och web_ui gick ut utan
+        # x-bf-session-id — gatewayens logs.session_id var tom för SAMTLIGA
+        # 53 818 Odoo-anrop 2026-12-03, och därmed kopplades aldrig
+        # bifrost.request.log.session_ref_id (0 av 533 685 rader).
+        bifrost_headers = self._bifrost_session_headers(session)
 
         # Utfalls-callbacken binds till sessionen (utfall-och-tokenmatning 3.6):
         # alla åtta körvägar går genom _build_loop, så en rad täcker dem alla.
