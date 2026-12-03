@@ -485,17 +485,62 @@ class GraphExecutor(models.Model):
         # PER cypher()-anrop, tusentals gånger under en indexering.
         #
         # `SET LOCAL` används inte här — det här är bara en läsning.
+        #
+        # FÄLLAN (fixad 2026-12-03): probe:n läste `pg_settings`, men den
+        # vyn FILTRERAS PER ROLL. Utan `pg_read_all_settings` syns raden
+        # inte alls — frågan returnerar noll rader, inte ett fel:
+        #
+        #     SET ROLE account18;
+        #     SELECT count(*) FROM pg_settings
+        #      WHERE name = 'shared_preload_libraries';
+        #     -> 0
+        #
+        # `fetchone()` gav då None, koden trodde att `age` inte var
+        # preloadat och föll igenom till `LOAD 'age'`, som nekas för en
+        # icke-superuser. Kommentaren här påstod att den vägen var "den
+        # gamla, fungerande" — den fungerar bara för superuser eller när
+        # `age.so` ligger i `$libdir/plugins/`.
+        #
+        # Mätt på account18: 163 000 fel på två dygn, ~80 000 per dygn, från
+        # `Cron: Tick (5 min)` som försökte skapa graf-kanter och nekades
+        # varje gång.
+        #
+        # `current_setting()` hade varit det naturliga svaret, men den
+        # kräver SAMMA rollrättighet:
+        #
+        #     SET ROLE account18;
+        #     SELECT current_setting('shared_preload_libraries');
+        #     -> ERROR: permission denied to examine
+        #        "shared_preload_libraries"
+        #
+        # Så den enda fråga som går att ställa utan särskilda rättigheter
+        # är den som faktiskt spelar roll: FUNGERAR cypher()? Testa den i
+        # en savepoint. Går den igenom är biblioteket laddat och vi behöver
+        # inget LOAD; går den inte igenom får LOAD-vägen försöka.
+        #
+        # Verifierat på account18 utan pg_read_all_settings:
+        #
+        #     SET ROLE account18;
+        #     SET search_path = ag_catalog, public;
+        #     SELECT * FROM ag_catalog.cypher('odoo_mind', $$ RETURN 1 $$)
+        #       AS (r agtype);
+        #     -> 1                                  (inga särskilda rättigheter)
         try:
-            self.env.cr.execute(
-                "SELECT 1 FROM pg_settings "
-                "WHERE name = 'shared_preload_libraries' "
-                "AND 'age' = ANY (string_to_array(setting, ','))")
-            if self.env.cr.fetchone():
+            self.env.cr.execute("SAVEPOINT age_probe")
+            try:
+                self.env.cr.execute(
+                    "SET LOCAL search_path = ag_catalog, public")
+                self.env.cr.execute(
+                    "SELECT * FROM ag_catalog.cypher('odoo_mind', "
+                    "$$ RETURN 1 $$) AS (r agtype)")
+                self.env.cr.execute("RELEASE SAVEPOINT age_probe")
                 return True
+            except Exception:  # noqa: BLE001
+                self.env.cr.execute("ROLLBACK TO SAVEPOINT age_probe")
+                self.env.cr.execute("RELEASE SAVEPOINT age_probe")
         except Exception:  # noqa: BLE001 — probe får aldrig fälla anropet
-            # Rollen kan sakna rätt att läsa pg_settings (kräver
-            # pg_read_all_settings). Då faller vi igenom till LOAD-vägen
-            # nedan, som är den gamla, fungerande.
+            # Savepointen själv gick inte att sätta — transaktionen kan
+            # redan vara förgiftad. Låt LOAD-vägen nedan hantera det.
             pass
 
         # EGEN SPARPUNKT. Anroparen har redan en (`graph_executor`), men
