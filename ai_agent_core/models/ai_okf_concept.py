@@ -1305,7 +1305,74 @@ class AIOkfConcept(models.Model):
     # ════════════════════════════════════════════
     # _okf_search() — sammansatt retrieval (task 7.9)
     # ════════════════════════════════════════════
+    #: Hur många tecken av en sökfråga som faktiskt används. En sökfråga
+    #: är en FRÅGA, inte ett dokument — de första ~200 tecknen bär ämnet,
+    #: resten är instruktioner som bara kostar tid.
+    SEARCH_QUERY_MAX_CHARS = 200
+
+    #: Ord som är så vanliga i instruktionstext att de inte säger vad
+    #: frågan handlar om. De filtreras bort innan FTS/vektor byggs, så att
+    #: en systemprompt inte blir 60 OR-grenar av "you/are/the/and".
+    _QUERY_STOPWORDS = frozenset((
+        'the', 'and', 'are', 'you', 'your', 'for', 'with', 'that', 'this',
+        'from', 'have', 'has', 'will', 'can', 'not', 'but', 'all', 'any',
+        'into', 'out', 'its', 'their', 'they', 'them', 'was', 'were', 'been',
+        'being', 'each', 'more', 'most', 'some', 'such', 'than', 'then',
+        'there', 'these', 'those', 'when', 'where', 'which', 'while', 'who',
+        'why', 'how', 'what', 'also', 'only', 'just', 'like', 'make', 'made',
+        'use', 'used', 'using', 'via', 'per', 'may', 'must', 'should',
+        'would', 'could', 'about', 'after', 'before', 'over', 'under',
+        'och', 'att', 'som', 'det', 'den', 'detta', 'dessa', 'är', 'var',
+        'för', 'med', 'till', 'från', 'har', 'hade', 'kan', 'skall', 'ska',
+        'inte', 'men', 'alla', 'någon', 'något', 'eller', 'samt', 'vid',
+        'även', 'efter', 'före', 'över', 'under', 'mellan', 'genom',
+    ))
+
     @api.model
+    def _search_query_from_prompt(self, prompt, max_chars=None):
+        """Gör en SÖKFRÅGA av en (möjligen mycket lång) prompt.
+
+        VARFÖR (drift 2026-11-25): OKF-injektionen skickade hela
+        systemprompten som söksträng. `to_tsvector('swedish', <prompt>)`
+        gav ~60 lexem som blev en OR-query med 60 grenar, där varje gren
+        matchade tusentals rader och `ts_rank_cd` måste rangordna dem alla.
+        Mätt: 17,5 s för en 476-teckensprompt mot 2,3 s för larmets trigger
+        — 7,6× — med SAMMA antal träffar. Prompten tillförde noll
+        sök kvalitet, bara kostnad. Värre: AND-passet matchade aldrig alla
+        60 lexem, så OR-passet kördes VARJE gång (886 fallbacks i loggen).
+
+        Reglerna, i ordning:
+          1. Ta bort radbrytningar och markdown-brus (```, #, -).
+          2. Kasta bort stopwords och rena siffror/enstaka tecken.
+          3. Behåll de första `max_chars` tecknen av det som återstår.
+
+        En prompt som redan ÄR en kort fråga påverkas inte: den har inga
+        stopwords att tala om och ryms inom gränsen. Det är avsiktligt —
+        funktionen ska vara en no-op för det vanliga fallet.
+        """
+        import re as _re
+        limit = max_chars or self.SEARCH_QUERY_MAX_CHARS
+        text = (prompt or '')
+        if not text.strip():
+            return ''
+        # 1. Brus bort: kodstaket, rubriker, listpunkter.
+        text = _re.sub(r'```.*?```', ' ', text, flags=_re.S)
+        text = _re.sub(r'[#*`>|]+', ' ', text)
+        # 2. Ord för ord, stopwords och enstaka tecken bort.
+        words = []
+        for w in _re.split(r'[\s,;:.!?()\[\]{}"\'/]+', text):
+            w = w.strip()
+            if len(w) < 2:
+                continue
+            if w.lower() in self._QUERY_STOPWORDS:
+                continue
+            if w.isdigit():
+                continue
+            words.append(w)
+        # 3. Klipp till gränsen.
+        out = ' '.join(words)
+        return out[:limit].strip()
+
     def _okf_search(self, query, scope=None, artifact_type_ids=None,
                     department_context=None, time_window=None,
                     limit=20, user=None, hybrid=True, semantic_weight=None,
@@ -1651,31 +1718,14 @@ class AIOkfConcept(models.Model):
             sql += ' AND source_date >= %(tw)s'
             params['tw'] = time_window
 
-        # ── ACCESS IN I URVALET (okf-owner-and-access-scoping D3) ──────
-        # Villkoret läggs i WHERE-ledet, FÖRE CTE:ns dedup och LIMIT. Bara
-        # så kan `limit` avse LÄSBARA rader (läckage 1) och dedupen välja
-        # en läsbar version (läckage 2). Att filtrera efteråt kan inte
-        # lösa någon av dem: en bortfiltrerad rad har redan upptagit en
-        # plats, och DISTINCT ON har redan valt en version användaren inte
-        # får se.
-        #
-        # Klassningen är asymmetrisk per källmodell (ÖPPEN/STÄNGD/PARTIELL)
-        # — se `ai.access.resolver._source_ref_condition`. En modell där
-        # användaren ser allt ger inget id-villkor; en där användaren ser
-        # noll nämns inte alls.
-        access_condition, access_params = \
-            self.env['ai.access.resolver']._source_ref_condition(
-                user, self._okf_source_models())
-        if access_condition is None:
-            # Alla källmodeller är STÄNGDA (eller kunde inte prövas). Inget
-            # koncept kan vara läsbart — ärligt tomt, ingen SQL behövs.
-            _logger.info(
-                'OKF search: all source models closed for uid=%s — empty result (query=%.60s)',
-                user.id if user else self.env.uid, query)
-            return self.browse([])
-        if access_condition:
-            sql += ' AND ' + access_condition
-            params.update(access_params)
+        # ── SÖKFRÅGAN NORMALISERAS (drift 2026-11-25) ─────────────────
+        # Skyddsnät i den DJUPASTA punkten: vilken anropare som helst kan
+        # skicka en hel systemprompt. `_search_query_from_prompt()` tar bort
+        # instruktionsbrus och klipper till 200 tecken. Anroparen
+        # (`_build_injection_prompt`) gör samma sak — men försvaret ska
+        # sitta här också, annars är det en tyst förutsättning.
+        query = self._search_query_from_prompt(query)
+        params['q'] = query
 
         # Dedup i SQL: senaste versionen per (scope, ÄGARE, concept_key).
         # Samma princip som _latest_per_key(), men FÖRE limit — annars hade

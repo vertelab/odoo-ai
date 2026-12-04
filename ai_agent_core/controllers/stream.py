@@ -4424,11 +4424,21 @@ class AIOpenAIAPI(http.Controller):
             wanted = [n.strip() for n in names.split(',') if n.strip()]
             domain.append(('name', 'in', wanted))
         elif coworker:
-            cw = request.env['ai.coworker'].sudo()
+            # Symmetri med /ai/v1/<coworker>/tools (pi-coworker-tool-sync §6).
+            # FÄLLAN (fixad 2026-11-25): denna route matchade bara på `name`
+            # eller numeriskt id. /tools matchar dessutom channel_alias, så
+            # en klient som skickade aliaset fick 404 här men 200 där —
+            # Pi:s skill-katalog blev tom utan att något loggades.
+            # `_resolve_coworker` hanterar namn, quest-<id>, channel_alias
+            # och name-slug; använd den i stället för egen sökning.
+            # Numeriskt id: `_resolve_coworker` tar `quest-<id>`, inte bart
+            # id — men den formen är dokumenterad och används av klienter.
+            # Behåll den därför explicit (pi-coworker-tool-sync §6).
             if coworker.isdigit():
-                rec = cw.browse(int(coworker)).exists()
+                rec = request.env['ai.coworker'].sudo().browse(
+                    int(coworker)).exists()
             else:
-                rec = cw.search([('name', '=', coworker)], limit=1)
+                rec = self._resolve_coworker(coworker)
             if not rec:
                 return Response(
                     json.dumps({'error': {
