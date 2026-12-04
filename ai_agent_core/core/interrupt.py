@@ -10,6 +10,7 @@ HITL-006: Mid-turn steering — drain_steer()
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -41,6 +42,50 @@ def needs_approval(risk_level: str, threshold: int = APPROVAL_THRESHOLD_DEFAULT)
 
 
 # ---------------------------------------------------------------------------
+# Argumentavtryck (hitl-hard-stop-pi-channel D3)
+# ---------------------------------------------------------------------------
+
+
+def args_digest(arguments) -> str:
+    """Stabilt avtryck av ett verktygsanrops argument.
+
+    Ett godkännande ska gälla EXAKT det anrop människan såg. Avtrycket binder
+    svaret till argumenten utan att argumentens värden behöver lagras —
+    begäran får bara bära nycklar (se `ApprovalRequest.arg_keys`).
+
+    Kanonisering: nycklar sorteras, JSON med sorterade nycklar och utan
+    ovidkommande blanksteg. Två dicts med samma innehåll men olika
+    nyckelordning ger därför samma avtryck; olika värden ger olika.
+
+    Anroparen MÅSTE skicka argumenten EFTER den normalisering som
+    `/ai/v1/tools/run` redan gör (JSON-sträng parsas, nästlad `arguments`
+    packas upp) — annars kanoniseras olika indata till samma avtryck.
+
+    Args:
+        arguments: Verktygets argument (dict), eller None/{} för inga.
+
+    Returns:
+        Hex-digest (sha256), tom sträng för tomma argument.
+    """
+    if not isinstance(arguments, dict) or not arguments:
+        return ''
+    try:
+        canonical = json.dumps(
+            arguments, sort_keys=True, separators=(',', ':'),
+            ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        # Icke-serialiserbara argument: avtrycket kan inte beräknas. Tom
+        # sträng = "inget avtryck", och svarsvalideringen kräver då inget
+        # (se `answer_approval`). Fail-closed ligger kvar på annat håll:
+        # hårt stopp kräver ändå ett svar via kanalen.
+        _logger.warning(
+            'args_digest: argumenten kunde inte serialiseras (%s)',
+            type(arguments).__name__)
+        return ''
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # ApprovalRequest — en fråga som väntar på svar (tools-run-approval-channel)
 # ---------------------------------------------------------------------------
 
@@ -65,6 +110,10 @@ class ApprovalRequest:
     risk_class: str = ''
     reason: str = ''
     created: float = field(default_factory=time.time)
+    # Avtryck av argumenten (hitl-hard-stop-pi-channel D3). Tom sträng =
+    # inget avtryck (inga argument, eller icke-serialiserbara). Klienten
+    # ekar tillbaka det i svaret; servern är auktoriteten på kanoniseringen.
+    args_digest: str = ''
 
     def to_dict(self) -> dict:
         """Formen som `/ai/interrupt/poll` skickar till klienten."""
@@ -76,6 +125,7 @@ class ApprovalRequest:
             'risk_class': self.risk_class,
             'reason': self.reason,
             'created': self.created,
+            'args_digest': self.args_digest,
         }
 
 
@@ -356,13 +406,32 @@ class WebUIInterruptHandler(InterruptHandler):
         return sorted(
             self.pending_approvals.values(), key=lambda r: r.created)
 
-    def answer_approval(self, request_id, approved, reason=''):
+    def answer_approval(self, request_id, approved, reason='', args_digest=None):
         """Registrera ett svar på en begäran.
+
+        Ett godkännande gäller exakt det anrop människan såg
+        (hitl-hard-stop-pi-channel D3). Klienten ekar tillbaka begärans
+        `args_digest`; stämmer det inte avvisas svaret (fail-closed) och
+        begäran ligger kvar — en senare, korrekt svar kan fortfarande tas
+        emot, och tidsgränsen gäller som vanligt.
+
+        `args_digest=None` betyder "klienten skickade inget avtryck". Det
+        accepteras bara när begäran själv saknar avtryck (inga argument).
+        En begäran MED avtryck kräver att svaret bär samma avtryck.
 
         Returns:
             bool: True om begäran fanns och svaret togs emot.
         """
-        if request_id not in self.pending_approvals:
+        pending = self.pending_approvals.get(request_id)
+        if pending is None:
+            return False
+        expected = getattr(pending, 'args_digest', '') or ''
+        if expected and args_digest != expected:
+            _logger.warning(
+                'approval digest mismatch for %s (request %s): '
+                'expected %s, got %s',
+                pending.tool_name, request_id,
+                (expected or '')[:12], (args_digest or '')[:12])
             return False
         self._approval_responses[request_id] = {
             'approved': bool(approved),

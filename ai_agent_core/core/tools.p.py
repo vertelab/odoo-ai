@@ -3649,6 +3649,11 @@ def _tool_odoo_write(env, model='', ids=None, values=None):
         fg = {}
     allowed = {}
     rejected = []
+    # Varför ett fält nekades. `compute`/`related` är INTE samma sak som
+    # "readonly" eller denylist: ett beräknat fält går inte att skriva
+    # direkt alls, och felmeddelandet ska säga det (hitl-hard-stop-pi-
+    # channel 4.1) i stället för att se ut som ett rättbart fältfel.
+    computed = []
     for fname, fval in vals.items():
         if fname in _ODOO_WRITE_DENYLIST or any(
                 fname.startswith(d) for d in _ODOO_WRITE_DENYLIST):
@@ -3656,12 +3661,31 @@ def _tool_odoo_write(env, model='', ids=None, values=None):
             continue
         finfo = fg.get(fname, {})
         field_obj = Model._fields.get(fname)
-        if finfo.get('readonly') or getattr(field_obj, 'compute', False) \
+        if getattr(field_obj, 'compute', False) \
                 or getattr(field_obj, 'related', False):
+            rejected.append(fname)
+            computed.append(fname)
+            continue
+        if finfo.get('readonly'):
             rejected.append(fname)
             continue
         allowed[fname] = fval
     if rejected:
+        # Ett beräknat fält kan inte sättas via odoo_write alls — peka på
+        # odoo_call_method, som går genom affärslagret och får skriva det.
+        if computed and len(computed) == len(rejected):
+            return ToolError(
+                f"Computed fields not writable via odoo_write on {model}: "
+                f"{', '.join(computed)}",
+                parameter=computed[0],
+                expected=(
+                    'odoo_call_method — the field is computed/related, so it '
+                    'cannot be written directly; it is set through the '
+                    'business layer'),
+                actual=', '.join(computed),
+                retryable=True,
+                tool_name='odoo_write',
+            ).to_json()
         # Vägledningen ska peka på RÄTT verktyg, inte bara avvisa
         # (atgardbara-verktygsfel D3). HTML-/textfält går inte att skriva
         # direkt här — de sätts vid skapandet via odoo_create.

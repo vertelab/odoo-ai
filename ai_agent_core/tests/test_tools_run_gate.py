@@ -190,8 +190,11 @@ class TestPiApprovalBridge(TransactionCase):
     Det som bevakas:
       1. Ett skrivande verktyg med godkännande passerar grinden.
       2. Utan godkännande nekas det fortfarande (fail-closed är kvar).
-      3. HÅRDA STOPP nekas ÄVEN med godkännande — Pi:s dialog visar bara en
-         sammanfattning och får inte bli en genväg runt dem.
+      3. HÅRDA STOPP nekas ÄVEN med godkännande (flaggan) — den sätts av
+         anroparen innan någon människa sett anropet, och får aldrig bli en
+         genväg runt dem. De går i stället genom SVARSKANALEN, där hela
+         anropet visas och godkännandet binds till argumentens avtryck
+         (hitl-hard-stop-pi-channel).
     """
 
     def _gate(self, tool_name, approved, mode=PermissionMode.INTERACTIVE):
@@ -304,7 +307,7 @@ class TestApprovalChannel(TransactionCase):
         self.assertEqual(
             set(payload),
             {'type', 'request_id', 'tool_name', 'arg_keys',
-             'risk_class', 'reason', 'created'})
+             'risk_class', 'reason', 'created', 'args_digest'})
 
     def test_approval_survives_repeated_reads(self):
         """Till skillnad från `_pending` töms inte en begäran vid läsning."""
@@ -365,6 +368,58 @@ class TestApprovalChannel(TransactionCase):
         self.assertTrue(callable(stream_mod._log_denial))
         self.assertIn('NEKAT', inspect.getsource(stream_mod._log_denial))
 
+    # ── hitl-hard-stop-pi-channel 1.1: argumentavtryck ──
+
+    def test_digest_ignores_key_order(self):
+        """1.1: samma innehåll i olika nyckelordning ger samma avtryck."""
+        from odoo.addons.ai_agent_core.core.interrupt import args_digest
+        self.assertEqual(
+            args_digest({'model': 'res.partner', 'ids': [1]}),
+            args_digest({'ids': [1], 'model': 'res.partner'}))
+
+    def test_digest_differs_on_values(self):
+        """1.1: olika värden ger olika avtryck — annars binds godkännandet fel."""
+        from odoo.addons.ai_agent_core.core.interrupt import args_digest
+        self.assertNotEqual(
+            args_digest({'state_id': 1356}),
+            args_digest({'state_id': 1357}))
+
+    def test_digest_of_empty_is_empty(self):
+        from odoo.addons.ai_agent_core.core.interrupt import args_digest
+        self.assertEqual(args_digest({}), '')
+        self.assertEqual(args_digest(None), '')
+
+    # ── hitl-hard-stop-pi-channel 2.1: avtrycket valideras ──
+
+    def test_answer_with_mismatched_digest_is_refused(self):
+        """2.1: fel avtryck avvisas — begäran ligger kvar (fail-closed)."""
+        handler = self._handler()
+        handler.register_approval(self._request(args_digest='abc123'))
+        self.assertFalse(handler.answer_approval(
+            'req-1', True, args_digest='deadbeef'))
+        self.assertEqual(len(handler.get_approvals()), 1,
+                         'en avvisad svar får inte ta bort begäran')
+        self.assertIsNone(handler.take_approval_response('req-1'))
+
+    def test_answer_with_matching_digest_is_accepted(self):
+        handler = self._handler()
+        handler.register_approval(self._request(args_digest='abc123'))
+        self.assertTrue(handler.answer_approval(
+            'req-1', True, args_digest='abc123'))
+        self.assertEqual(handler.get_approvals(), [])
+
+    def test_answer_without_digest_refused_when_request_has_one(self):
+        """Ett svar UTAN avtryck får inte godkänna en begäran MED avtryck."""
+        handler = self._handler()
+        handler.register_approval(self._request(args_digest='abc123'))
+        self.assertFalse(handler.answer_approval('req-1', True))
+
+    def test_answer_without_digest_ok_when_request_has_none(self):
+        """Inga argument = inget avtryck; då krävs inget i svaret."""
+        handler = self._handler()
+        handler.register_approval(self._request(arg_keys=[], args_digest=''))
+        self.assertTrue(handler.answer_approval('req-1', True))
+
     # ── 5.2: en needs_user-gren måste försöka registrera ──
 
     def test_needs_user_tries_the_channel_first(self):
@@ -381,16 +436,45 @@ class TestApprovalChannel(TransactionCase):
         self.assertIn('_wait_for_approval', src,
                       'needs_user-grenen måste vänta på svaret')
 
-    def test_hard_stop_never_reaches_the_channel(self):
-        """Hårda stopp ska nekas utan att fråga — även med kanal."""
+    def test_hard_stop_reaches_the_channel_when_requested(self):
+        """hitl-hard-stop-pi-channel 3.1: hårda stopp går genom kanalen.
+
+        Tidigare undantogs de (`not _is_hard_stop`) och nekades alltid —
+        vilket gjorde odoo_call_method oanvändbart från Pi. Nu registreras
+        begäran och verktyget exekveras först efter ett svar.
+        """
+        import inspect
+        import textwrap
+        from odoo.addons.ai_agent_core.controllers import stream as stream_mod
+        src = textwrap.dedent(
+            inspect.getsource(stream_mod.AIOpenAIAPI.tools_run))
+        self.assertNotIn(
+            '_needs_user_unmet and not _is_hard_stop', src,
+            'kanal-grenen får inte längre undanta hårda stopp')
+        self.assertIn(
+            '_needs_user_unmet and _handler is not None', src,
+            'kanal-grenen måste gälla även hårda stopp')
+
+    def test_hard_stop_flag_still_refused(self):
+        """3.1: flaggan ensam får ALDRIG släppa igenom ett hårt stopp."""
         import inspect
         import textwrap
         from odoo.addons.ai_agent_core.controllers import stream as stream_mod
         src = textwrap.dedent(
             inspect.getsource(stream_mod.AIOpenAIAPI.tools_run))
         self.assertIn(
-            'not _is_hard_stop', src,
-            'kanal-grenen måste undanta hårda stopp')
+            'approved_by_user and not _is_hard_stop', src,
+            'flaggan måste fortfarande undanta hårda stopp')
+
+    def test_hard_stop_denial_names_the_missing_channel(self):
+        """3.2: nekandet ska namnge den SAKNADE kanalen, inte "förbjudet"."""
+        import inspect
+        import textwrap
+        from odoo.addons.ai_agent_core.controllers import stream as stream_mod
+        src = textwrap.dedent(
+            inspect.getsource(stream_mod.AIOpenAIAPI.tools_run))
+        self.assertIn('no approval channel connected', src)
+        self.assertIn('_is_hard_stop', src)
 
 
 @tagged('ai_core', 'post_install', '-at_install')

@@ -143,6 +143,33 @@ class TestActionableToolErrors(common.TransactionCase):
         self.assertIn('odoo_create', data['expected'],
                       'felet ska peka på rätt verktyg')
 
+    def test_odoo_write_computed_field_points_to_call_method(self):
+        """hitl-hard-stop-pi-channel 4.2: beräknat fält ⇒ odoo_call_method.
+
+        `company_registry` på res.partner är `compute` — det går inte att
+        skriva direkt alls. Felet ska skilja det från ett readonly-fält och
+        namnge vägen som FUNGERAR (odoo_call_method), inte påstå att fältet
+        bara är "inte skrivbart".
+        """
+        from odoo.addons.ai_agent_core.core.tools import _tool_odoo_write
+        field = self.env['res.partner']._fields.get('company_registry')
+        self.assertIsNotNone(field)
+        self.assertTrue(
+            getattr(field, 'compute', False),
+            'company_registry förväntas vara beräknat — testet bygger på det')
+        partner = self.env['res.partner'].create({'name': 'computed-probe'})
+        raw = _tool_odoo_write(
+            self.env, model='res.partner', ids=[partner.id],
+            values={'company_registry': '556677-8899'})
+        data = json.loads(raw)
+        self.assertIn('error', data)
+        self.assertIn('computed', data['error'].lower(),
+                      'felet ska säga att fältet är beräknat')
+        self.assertIn('odoo_call_method', data['expected'],
+                      'felet ska peka på odoo_call_method')
+        self.assertNotIn('readonly', data['expected'].lower(),
+                         'ett beräknat fält är inte ett readonly-fältfel')
+
     # ── 3.1–3.4 data-definierade verktyg ──────────────────────────────
 
     def _youtube_tool(self, name):
