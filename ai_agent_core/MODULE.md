@@ -620,3 +620,34 @@ strukturtestet: det läser källkoden och kräver att varje anropare av
 `_execute_tool`/`_execute_tools_parallel` också anropar `_gate_tool_calls`.
 Sviten: 14 failed / 12 error av 1065 — inga nya fel mot baslinjen
 (14/14 av 1043), två `test_actionable_errors` fixade.
+
+## Cron-resultat (cron-task-result-ai)
+
+De fyra tunga cron-tasksen returnerar `cron_tick`-kontraktet
+`{'result': {...}, 'metrics': {...}, 'objects': [...]}` i stället för en
+summa eller ingenting. Se `cron_tick`-modulens README för formen.
+
+| Task | `count` | Objekt-rader |
+|---|---|---|
+| `_okf_cron_index_dirty` | indexerade **poster** (inte koncept) | en per post: `model`/`res_id` → `ai.okf.concept` |
+| `_sync_all` | synkade poster totalt | en per **definition**, `role='updated'` eller `'failed'` |
+| `generate_weekly_report` | skapade rapporter | `ai.kaizen.report` |
+| `generate_monthly_summaries` | skapade sammanfattningar | `ai.coworker.monthly_summary` |
+
+**`_sync_all` sväljer inte längre fel.** En definition som kastar blir
+`role='failed'` med felets text; körningen förblir `ok` (felet är isolerat
+per definition) men `result_failed` är > 0.
+
+### Tokenmätning
+
+`_okf_run_tokens()` mäter den debiteringsgrundande förbrukningen för **den
+egna körningen**: summan av `token_sys` på de `ai.coworker.session.line`-rader
+som skapades i sammanfattningssessionen under körningen. Inte sessionens
+total (den ackumulerar sedan den skapades) och inte ett före/efter-delta
+(det fångar även dashboardens manuella körning).
+
+Tre utfall: `0` = mätt, inga LLM-anrop · `N` = mätt · `None` = kunde inte
+mätas, fältet lämnas tomt.
+
+Känd överskattning: två helt samtidiga körningar delar `create_date`-fönster
+och räknar in varandras tokens. Felet är alltid en överskattning.
