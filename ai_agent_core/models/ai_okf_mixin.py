@@ -444,7 +444,9 @@ class AIOkfMixin(models.AbstractModel):
             Target = self.env[model_name]
             if hasattr(Target, '_okf_artifact_type'):
                 return Target._okf_artifact_type()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — best-effort: a bridge that cannot
+            # answer falls back to the model name below; the link kind is
+            # cosmetic and must never break the indexing.
             pass
         return model_name.replace('.', '_')
 
@@ -716,11 +718,11 @@ class AIOkfMixin(models.AbstractModel):
             weight = self.IMPORTANCE_WEIGHTS.get(kind, 1.0)
             score += weight
             if kind == 'action_required':
-                reasons.append('kräver åtgärd')
+                reasons.append('needs action')
             elif kind == 'due':
-                reasons.append('har förfallodatum')
+                reasons.append('has a due date')
             elif kind == 'customer':
-                reasons.append('har kund')
+                reasons.append('has a customer')
             else:
                 reasons.append(kind)
         return score, reasons
@@ -1198,8 +1200,19 @@ class AIOkfMixin(models.AbstractModel):
         """Generera OKF-fälten och skriv konceptet. EN väg.
 
         Anropas av cronen OCH av debug-knappen — ingen separat
-        implementation finns. Returnerar konceptet (första ägaren/språket)
-        eller None om posten hoppades över.
+        implementation finns. Returnerar en recordset med de koncept som
+        skapades eller uppdaterades (en per ägare × språk), eller en tom
+        recordset om posten hoppades över.
+
+        Listan, inte det första konceptet (cron-task-result-ai D1): en post
+        med N ägare ger N koncept, och cronen ska rapportera dem ALLA som
+        objekt-rader. Anropare som bara vill veta OM något skapades prövar
+        listans sanning; en som vill ha ett koncept tar `[0]`.
+
+        Returnerar en recordset av `ai.okf.concept` (tom när posten hoppades
+        över). En recordset beter sig som en lista för anroparen — `if`,
+        `len()` och `[0]` fungerar — men bär också modell och id för den som
+        ska bygga en objekt-rad.
 
         Med fler än ett språk indexeras posten EN gång per språk, som
         syskon-koncept (okf-website-mixin D4/4.3b). Innehållet läses via
@@ -1215,7 +1228,7 @@ class AIOkfMixin(models.AbstractModel):
         if max_chars is None:
             max_chars = self._okf_summary_max_chars()
 
-        first = None
+        concepts = []
         owners = self._okf_owner_vals_list()
         # Ägaren hamnar i NYCKELN bara när posten indexeras för FLER ÄN EN
         # ägare (okf-owner-and-access-scoping D6, rättat under
@@ -1279,8 +1292,11 @@ class AIOkfMixin(models.AbstractModel):
                 owner_vals=p['owner_vals'], clear_dirty=False,
                 key_owner_id=p['key_owner'], embedding=p['embedding'],
                 summary=p['summary'])
-            if concept and first is None:
-                first = concept
+            if concept:
+                # Läs ut id:t NU: ett koncept kan bli ogiltigt efter
+                # `invalidate_all()` (design Risks). Listan bär id, inte
+                # en recordset som kan peka på en död cache.
+                concepts.append(concept.id)
 
         # Flaggan rensas EN gång, efter samtliga ägare och språk. Anroparen
         # äger rensningen just för att N ägare inte ska ge N rensningar (som
@@ -1303,13 +1319,13 @@ class AIOkfMixin(models.AbstractModel):
         # OBS: `_clear_okf_dirty` bor på MIXINEN (källposten) — inte på
         # `ai.okf.concept`. Att anropa den på det returnerade konceptet
         # kastar AttributeError (fångat av testet 2026-10-06).
-        if first is not None or self._okf_skip_reason() or not (
+        if concepts or self._okf_skip_reason() or not (
                 self._okf_body_source() or '').strip() \
                 or not self._okf_is_ready():
             # `_okf_is_ready()` False → rensningen sker INTE; posten väntar.
             if self._okf_is_ready():
                 self._clear_okf_dirty()
-        return first
+        return self.env['ai.okf.concept'].browse(concepts)
 
     def _okf_index_record_one(self, lang=None, max_chars=None, session=None,
                               owner_vals=None, clear_dirty=True,
@@ -1460,16 +1476,18 @@ class AIOkfMixin(models.AbstractModel):
         och den tas bort i F2.5).
         """
         self.ensure_one()
-        concept = self._okf_index_record()
+        # `_okf_index_record` returnerar ALLA koncept (en per ägare × språk);
+        # knappen svarar bara på om något skapades.
+        concepts = self._okf_index_record()
         return {
             'type': 'ir.actions.client',
             'tag': 'display_notification',
             'params': {
-                'type': 'success' if concept else 'warning',
+                'type': 'success' if concepts else 'warning',
                 'title': 'OKF',
                 'message': (
                     'Concept saved.'
-                    if concept else
+                    if concepts else
                     'No concept was created — the text is empty or the '
                     'record was removed. See the log.'),
                 'sticky': False,
@@ -1743,15 +1761,34 @@ class AIOkfMixin(models.AbstractModel):
         **`time_budget` (sekunder)** gör att cronen ger tillbaka innan
         nästa körning startar. Utan den kan två körningar överlappa och
         hålla `ir_cron`-låset samtidigt (mätt 2026-09-23).
+
+        **Returvärdet är kontraktsformen** (cron-task-result-ai):
+
+            {'result': {'count', 'remaining', 'tokens'},
+             'metrics': {'queue_depth', 'cap', 'by_model'},
+             'objects': [{'model', 'id', 'role', 'result': [...]}, ...]}
+
+        `count` räknar POSTER, inte koncept: en post med två ägare är en
+        post och två objekt-rader (D2). `tokens` är körningens egen
+        debitering (D6) — 0 när inga LLM-anrop gjordes, tomt när mätningen
+        inte gick att göra (D7).
         """
         if time_budget is None:
             time_budget = self.OKF_CRON_TIME_BUDGET
         deadline = time.monotonic() + time_budget
 
+        # Tokenmätningens startpunkt (D6). Sätts FÖRE sessionen skapas så
+        # att en session som skapas under körningen inte kan ha rader före
+        # fönstret. Mätningen summerar `token_sys` på session_line-rader
+        # med `create_date >= started` — sessionens `token_sys` är en summa
+        # över allt sedan sessionen skapades och duger inte.
+        started = fields.Datetime.now()
+
         max_chars = self._okf_summary_max_chars()
         session = self._okf_summarize_session()
         total = 0
         skipped_for_time = 0
+        objects = []
 
         # FYND 2026-09-30 (F4.2): taket fördelas RÄTTVIST mellan modellerna.
         # Tidigare fyllde de första modellerna hela taket och de sista svalt:
@@ -1786,9 +1823,12 @@ class AIOkfMixin(models.AbstractModel):
         # Tidsbudgeten är orörd: loopen nedan avbryter fortfarande vid
         # deadline, så ett höjt tak förlänger aldrig körningen.
         queue_depth = 0
+        by_model = {}
         for model_name in ordered:
-            queue_depth += self.env[model_name].sudo().search_count(
+            dirty_count = self.env[model_name].sudo().search_count(
                 [('okf_dirty', '=', True)])
+            queue_depth += dirty_count
+            by_model[model_name] = dirty_count
         cap = self._okf_adaptive_cap(batch_size, queue_depth)
         if cap != batch_size:
             _logger.info(
@@ -1864,10 +1904,8 @@ class AIOkfMixin(models.AbstractModel):
                     skipped_for_time += 1
                     continue
                 try:
-                    concept = rec._okf_index_record(
+                    concepts = rec._okf_index_record(
                         max_chars=max_chars, session=session)
-                    if concept:
-                        total += 1
                 except Exception as e:  # noqa: BLE001
                     # Posten förblir dirty och plockas upp nästa varv.
                     # exc_info: ett kraschande resultat får inte se ut som
@@ -1875,6 +1913,25 @@ class AIOkfMixin(models.AbstractModel):
                     _logger.warning(
                         'OKF cron: indexing failed for %s,%s: %s',
                         model_name, rec.id, e, exc_info=True)
+                    # RAPPORTERA FELET (cron-task-result-ai): tyst loggning
+                    # gjorde en halv trasig indexering till en grön
+                    # körning. Posten förblir dirty — raden säger att
+                    # försöket gjordes och varför det inte gick.
+                    objects.append({
+                        'model': model_name, 'id': rec.id,
+                        'role': 'failed', 'detail': str(e),
+                    })
+                    continue
+                if not concepts:
+                    # Avförd eller omogen post: kvar i kön, ingen rad.
+                    continue
+                total += 1
+                for concept in concepts:
+                    objects.append({
+                        'model': model_name, 'id': rec.id,
+                        'role': 'created',
+                        'result': ['ai.okf.concept', concept.id],
+                    })
             # Outnyttjad del av modellens andel går till nästa modell.
             spare = max(0, spare - max(0, remaining - len(dirty)))
 
@@ -1888,7 +1945,69 @@ class AIOkfMixin(models.AbstractModel):
                 'OKF cron: the time budget (%ss) ran out after %s records — '
                 '%s left for the next round',
                 time_budget, total, skipped_for_time)
-        return total
+        return {
+            'result': {
+                'count': total,
+                'remaining': skipped_for_time,
+                'tokens': self._okf_run_tokens(
+                    session, started, fields.Datetime.now()),
+            },
+            'metrics': {
+                'queue_depth': queue_depth,
+                'cap': cap,
+                'by_model': by_model,
+            },
+            'objects': objects,
+        }
+
+    def _okf_run_tokens(self, session, started, ended=None):
+        """Debiteringstokens som DEN HÄR körningen orsakade (D6/D7).
+
+        Summerar `token_sys` på de `ai.coworker.session.line`-rader som
+        skapades i sammanfattningssessionen sedan `started` (och före
+        `ended`, när den anges). `token_sys` är debiteringsgrunden inkl.
+        marginal, inte råa tokens.
+
+        TRE UTFALL, och skillnaden är poängen:
+
+            0     mätningen gjordes och körningen förbrukade inget
+                  (ingen post behövde en LLM)
+            N > 0 mätningen gjordes och körningen förbrukade N
+            None  mätningen kunde INTE göras — fältet lämnas tomt, för
+                  0 hade påstått en mätning som aldrig skedde
+
+        Ingen session (coworker_default_assistent saknas) → inga LLM-anrop
+        kunde göras → 0. En oläsbar session_line-modell → None.
+
+        KÄND ÖVERSKATTNING: dashboardens manuella indexering anropar samma
+        metod och samma session utanför cron-låset. Kör de två samtidigt
+        delar de `create_date`-fönster och båda räknar in bådas tokens.
+        Felet är en överskattning, aldrig en underskattning, och syns som
+        en topp i `result_tokens`.
+        """
+        if not session:
+            return 0
+        if 'ai.coworker.session.line' not in self.env:
+            _logger.warning(
+                'OKF cron: ai.coworker.session.line is missing — the token '
+                'measurement cannot be made; result.tokens is left empty')
+            return None
+        domain = [
+            ('session_id', '=', session.id),
+            ('create_date', '>=', started),
+        ]
+        if ended:
+            domain.append(('create_date', '<', ended))
+        try:
+            # `search` triggar flush, så rader som skrivits i den här
+            # transaktionen hittas (design Risks).
+            lines = self.env['ai.coworker.session.line'].sudo().search(domain)
+            return sum(line.token_sys or 0 for line in lines)
+        except Exception:  # noqa: BLE001 — mätningen får inte fälla körningen
+            _logger.exception(
+                'OKF cron: the token measurement failed — result.tokens is '
+                'left empty')
+            return None
 
     # ==================================================================
     # Debug-menyn — OKF-valet per post (skalbaggen)

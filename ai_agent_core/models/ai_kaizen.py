@@ -75,7 +75,17 @@ class AIKaizenReport(models.Model):
             r.display_name = f'Kaizen: {quest_name} — vecka {week}'
 
     def generate_weekly_report(self, quest=None):
-        """Cron: generate kaizen reports for all (or one) active quests."""
+        """Cron: generate kaizen reports for all (or one) active quests.
+
+        Returns the contract shape (cron-task-result-ai D5/D6): one object
+        row per created report and `count` = reports created. A run that
+        created nothing returns `count = 0` with a summary — that is a
+        completed run, not an absence of measurement.
+
+        No source is examined (the row is the CREATED report, not an object
+        the run acted on), so `model`/`res_id` are the target and
+        `result_model`/`result_id` stay empty.
+        """
         if quest:
             coworkers = quest
         else:
@@ -85,7 +95,7 @@ class AIKaizenReport(models.Model):
         week_start = today - timedelta(days=today.weekday() + 7)  # Last Monday
         week_end = week_start + timedelta(days=6)  # Last Sunday
 
-        created = 0
+        objects = []
         for q in coworkers:
             # Skip if already generated this week
             existing = self.search([
@@ -97,11 +107,22 @@ class AIKaizenReport(models.Model):
 
             report = self._create_report_for_quest(q, week_start, week_end)
             if report:
-                created += 1
+                objects.append({
+                    'model': 'ai.kaizen.report', 'id': report.id,
+                    'role': 'created',
+                })
 
+        created = len(objects)
         _logger.info('Kaizen: generated %d reports for week %s',
                      created, week_start.isoformat())
-        return created
+        return {
+            'result': {
+                'count': created,
+                'summary': '%d reports for week %s' % (
+                    created, week_start.isoformat()),
+            },
+            'objects': objects,
+        }
 
     def _create_report_for_quest(self, quest, week_start, week_end):
         """Create a single kaizen report for one coworker."""

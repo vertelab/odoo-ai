@@ -286,3 +286,8 @@ from . import test_session_history_tool_pairing
 from . import test_tool_call_quality
 from . import test_turn_quality_verdict
 from . import test_discuss_channel_membership
+
+# cron-task-result-ai: de fyra tunga cron-tasksen rapporterar objekt,
+# räknare och tokens i kontraktsformen (cron_tick `_parse_result`), i
+# stället för att returnera en summa eller ingenting.
+from . import test_cron_task_result

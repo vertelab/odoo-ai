@@ -2,8 +2,12 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 {
     'name': 'AI: Agent Core',
+<<<<<<< HEAD
     # Version = <Odoo series> + module version. Bump the module version in ALL branches.
-    'version': '2.0.107',
+    'version': '2.0.108',
+=======
+    'version': '18.0.2.0.65',
+>>>>>>> 13d883a4 ([IMP] ai_agent_core: report cron results in the cron_tick contract)
     'summary': 'AI Agent Core — Org-stomme, heartbeat, onboarding, task-system',
     'category': 'AI Orchestration',
     'description': """

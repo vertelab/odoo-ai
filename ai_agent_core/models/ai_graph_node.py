@@ -398,15 +398,35 @@ class GraphNodeDefinition(models.Model):
         }
 
     def _sync_all(self):
-        """Sync all active definitions."""
+        """Sync all active definitions. Returns the contract shape.
+
+        One object row per definition (cron-task-result-ai D3), not per
+        record: a definition syncs thousands of records, and a row per
+        record would be thousands of rows per run. `res_id=0` means "the
+        row describes a model, not one object" — the count travels in
+        `detail`.
+
+        A definition that raises is reported as `role='failed'` with the
+        error text (D4). The run stays `ok` — the failure is isolated per
+        definition, and the remaining definitions must still be synced.
+        What was wrong before was the SILENCE, not the isolation.
+        """
+        objects = []
+        synced_total = 0
+        failed = 0
         for defn in self.search([('active', '=', True)]):
+            model_name = defn.model_id.model
             try:
-                model = self.env.get(defn.model_id.model)
+                model = self.env.get(model_name)
                 if model is None:
-                    _logger.warning("Model %s not found for definition %s",
-                                    defn.model_id.model, defn.graph_label)
-                    continue
-                defn._sync_batch(model)
+                    raise UserError(_(
+                        "Model %s not found") % model_name)
+                synced = defn._sync_batch(model)
+                synced_total += synced
+                objects.append({
+                    'model': model_name, 'id': 0, 'role': 'updated',
+                    'detail': '%d synced' % synced,
+                })
             except Exception as e:
                 # ROLLBACK BEFORE TOUCHING THE ORM AGAIN.
                 #
@@ -426,7 +446,19 @@ class GraphNodeDefinition(models.Model):
                 # Transaktionen är redan återställd av sparpunkten runt
                 # anropet; en rollback här river anroparens transaktion.
                 _logger.error("Sync failed for %s: %s", defn.graph_label, e)
+                # `last_error` sätts fortfarande — UI:t och `_graph_health()`
+                # läser den. Raden är körningshistoriken, fältet är
+                # definitionens nuläge: två konsumenter, samma källa.
                 defn.write({'last_error': str(e)})
+                failed += 1
+                objects.append({
+                    'model': model_name, 'id': 0, 'role': 'failed',
+                    'detail': str(e),
+                })
+        return {
+            'result': {'count': synced_total, 'failed': failed},
+            'objects': objects,
+        }
 
 
 class GraphExecutor(models.Model):
