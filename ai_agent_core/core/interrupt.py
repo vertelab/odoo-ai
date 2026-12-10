@@ -18,6 +18,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
 
+try:  # Odoo finns alltid i drift; testerna kan köra utan.
+    from odoo import fields
+except ImportError:  # pragma: no cover
+    fields = None
+
 _logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -392,19 +397,144 @@ class WebUIInterruptHandler(InterruptHandler):
 
     # ── Väntande godkännanden (tools-run-approval-channel) ──
 
-    def register_approval(self, request):
-        """Registrera en väntande godkännandebegäran.
+    # ── DB-backade godkännanden (HITL-B, 2026-12-07) ──────────────
+    #
+    # VARFÖR: `_webui_handlers` är en in-process-dict. Odoo kör 8
+    # workers, så `/ai/v1/tools/run` (worker A) registrerade begäran i
+    # A:s dict medan `/ai/interrupt/poll` (worker B) letade i B:s dict
+    # — hittade inget, svarade `done`, och anropet timade ut efter 60 s.
+    # Uppmätt 2026-12-07: 6 godkännanden "ok" i worker A, men anropet
+    # nekades ändå ("approval timed out") eftersom det väntade i B.
+    #
+    # Nu lagras begäran i `ai.coworker.hitl` (riktig tabell). Den är
+    # worker-oberoende och syns dessutom i Odoo-UI:t, vilket ger ett
+    # spår av vem som godkände vad.
+    #
+    # Fallback: saknas `env` (tester, rena Python-kontexter) används
+    # den gamla dicten. Beteendet är då som förut — sämre, men inte
+    # trasigare.
 
-        Begäran ligger kvar tills den besvaras eller tidsgränsen går ut —
-        till skillnad från `_pending`, som töms vid första läsningen.
-        """
+    def _hitl_model(self):
+        """ai.coworker.hitl-recordset, eller None om env saknas."""
+        if self.env is None:
+            return None
+        try:
+            return self.env['ai.coworker.hitl'].sudo()
+        except Exception:  # noqa: BLE001 — fallback är rätt här
+            return None
+
+    def _session_record(self):
+        """ai.coworker.session som handlern hör till (krävs av tabellen)."""
+        if self.env is None:
+            return None
+        key = str(self.session_uuid or '')
+        if not key.startswith('tools-run-'):
+            return None
+        try:
+            sid = int(key.split('tools-run-', 1)[1])
+        except (TypeError, ValueError):
+            return None
+        try:
+            sess = self.env['ai.coworker.session'].sudo().browse(sid)
+            return sess if sess.exists() else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def register_approval(self, request):
+        """Registrera en väntande godkännandebegäran (DB först)."""
+        model = self._hitl_model()
+        sess = self._session_record()
+        if model is not None and sess is not None:
+            # coworker_id och user_id är required på ai.coworker.hitl.
+            # Sessionen bär båda (ai_session.py:92 och :2183), så de behöver
+            # inte gissas — men saknas de är det ett fel i anroparen, inte
+            # något att fylla ut med en godtycklig post.
+            coworker = sess.coworker_id
+            approver = sess.user_id
+            if not coworker or not approver:
+                _logger.warning(
+                    'HITL-B: session %s saknar coworker/user — kan inte '
+                    'skapa en DB-post för %s', sess.id, request.tool_name)
+                self.pending_approvals[request.request_id] = request
+                return request
+            try:
+                model.create({
+                    'coworker_id': coworker.id,
+                    'user_id': approver.id,
+                    'session_id': sess.id,
+                    'action_type': 'tool_approval',
+                    'object_type': request.tool_name,
+                    'context_hash': request.request_id,
+                    'request_summary': '%s (%s) — %s' % (
+                        request.tool_name,
+                        request.risk_class or 'high',
+                        request.reason or 'requires approval'),
+                    'context': json.dumps({
+                        'request_id': request.request_id,
+                        'tool_name': request.tool_name,
+                        'arg_keys': list(request.arg_keys or []),
+                        'risk_class': request.risk_class,
+                        'reason': request.reason,
+                        'args_digest': request.args_digest,
+                        'created': request.created,
+                    }, sort_keys=True),
+                    'risk_level': ('destructive'
+                                   if request.risk_class == 'destructive'
+                                   else 'high'),
+                    'state': 'asked',
+                })
+            except Exception as e:  # noqa: BLE001
+                _logger.warning(
+                    'HITL-B: kunde inte spara begäran %s i DB (%s) — '
+                    'faller tillbaka på in-process-dict',
+                    request.request_id, e)
+        # Alltid i dict också: samma worker ska hitta den utan DB-läsning.
         self.pending_approvals[request.request_id] = request
         return request
 
+    def _db_pending(self):
+        """Väntande begäranden ur DB som ApprovalRequest-objekt."""
+        model = self._hitl_model()
+        sess = self._session_record()
+        if model is None or sess is None:
+            return []
+        try:
+            recs = model.search([
+                ('session_id', '=', sess.id),
+                ('action_type', '=', 'tool_approval'),
+                ('state', '=', 'asked'),
+            ], order='create_date')
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for r in recs:
+            try:
+                ctx = json.loads(r.context or '{}')
+            except (TypeError, ValueError):
+                ctx = {}
+            out.append(ApprovalRequest(
+                request_id=ctx.get('request_id') or r.context_hash or '',
+                tool_name=ctx.get('tool_name') or r.object_type or '',
+                arg_keys=list(ctx.get('arg_keys') or []),
+                risk_class=ctx.get('risk_class') or r.risk_level or '',
+                reason=ctx.get('reason') or '',
+                created=float(ctx.get('created') or 0),
+                args_digest=ctx.get('args_digest') or '',
+            ))
+        return out
+
     def get_approvals(self) -> list:
-        """Alla väntande begäranden, i skapelseordning."""
-        return sorted(
-            self.pending_approvals.values(), key=lambda r: r.created)
+        """Alla väntande begäranden, i skapelseordning (DB + dict)."""
+        seen, merged = set(), []
+        for r in self._db_pending():
+            if r.request_id and r.request_id not in seen:
+                seen.add(r.request_id)
+                merged.append(r)
+        for r in self.pending_approvals.values():
+            if r.request_id not in seen:
+                seen.add(r.request_id)
+                merged.append(r)
+        return sorted(merged, key=lambda r: r.created)
 
     def answer_approval(self, request_id, approved, reason='', args_digest=None):
         """Registrera ett svar på en begäran.
@@ -438,6 +568,28 @@ class WebUIInterruptHandler(InterruptHandler):
             'reason': reason or '',
         }
         self.pending_approvals.pop(request_id, None)
+        # DB-posten stängs så att en annan worker ser beslutet.
+        model = self._hitl_model()
+        sess = self._session_record()
+        if model is not None and sess is not None:
+            try:
+                rec = model.search([
+                    ('session_id', '=', sess.id),
+                    ('action_type', '=', 'tool_approval'),
+                    ('context_hash', '=', request_id),
+                    ('state', '=', 'asked'),
+                ], limit=1)
+                if rec:
+                    rec.write({
+                        'state': 'approved' if approved else 'rejected',
+                        'decided_at': fields.Datetime.now(),
+                        'decided_by': self.env.uid,
+                        'decision': reason or '',
+                    })
+            except Exception as e:  # noqa: BLE001
+                _logger.warning(
+                    'HITL-B: kunde inte stänga DB-posten %s (%s)',
+                    request_id, e)
         return True
 
     def take_approval_response(self, request_id):

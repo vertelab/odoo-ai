@@ -522,3 +522,49 @@ class TestUnlabelledMatchGuard(TransactionCase):
         """Label i en sats, annan klausul efter — får inte felflaggas."""
         self.executor._refuse_unlabelled_match(
             "MATCH (n:OdooPartner) SET n.seen = true RETURN n")
+
+    def test_literal_containing_match_keyword_passes(self):
+        """Nyckelordet MATCH inuti en strängliteral är data, inte syntax.
+
+        FYND 2026-12-05 (ledningssystem): två MailMessage-poster hade
+        "feat(3way-match)" i ämnet. Vakten läste rå fråga, träffade ordet
+        i ämnesraden och tolkade parentesen i `(18.0.1.0.0 -> 18.0.1.1.0)`
+        som ett nodmönster utan label. `_upsert_node` avvisade därför sin
+        egen giltiga MERGE, `last_error` sattes och Zabbix larmade — fast
+        ingen fråga var trasig.
+        """
+        self.executor._refuse_unlabelled_match(
+            "MERGE (n:MailMessage {id: 20888}) "
+            "SET n.name = 'You have been assigned to feat(3way-match): "
+            "ren CE-modul', n.model = 'user_mail_ai.mail'")
+
+    def test_literal_with_parentheses_passes(self):
+        """Parenteser i ett värde är inte ett nodmönster."""
+        self.executor._refuse_unlabelled_match(
+            "MATCH (n:OdooPartner) SET n.name = 'a (b) c' RETURN n")
+
+    def test_escaped_quote_inside_literal_passes(self):
+        """AGE-escaping (`\\'`) får inte avsluta literalen i förtid.
+
+        `_cypher_value()` escapar citattecken som `\\'` — se dess
+        docstring. Läser vakten literalen fel blir resten av värdet
+        "struktur" och en giltig fråga avvisas.
+        """
+        self.executor._refuse_unlabelled_match(
+            "MATCH (n:OdooPartner) SET n.name = 'Carl Falk\\'s (x)' "
+            "RETURN n")
+
+    def test_comment_containing_match_keyword_passes(self):
+        """En kommentar är inte en sats."""
+        self.executor._refuse_unlabelled_match(
+            "MATCH (n:OdooPartner) // MATCH (x) RETURN n\nRETURN n")
+
+    def test_unlabelled_match_in_second_clause_is_refused(self):
+        """Bortskalning av literaler får inte göra vakten blind.
+
+        En verkligt label-lös MATCH i en andra sats ska fortfarande nekas —
+        det är hela skyddet mot AGE-segfaulen.
+        """
+        with self.assertRaises(UserError):
+            self.executor._refuse_unlabelled_match(
+                "MATCH (n:OdooPartner) MATCH (m) RETURN n, m")

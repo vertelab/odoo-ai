@@ -22,6 +22,7 @@ Usage (XML in bridge module):
 
 import json
 import logging
+import re
 from datetime import datetime
 
 from odoo import models, fields, api, _
@@ -30,6 +31,24 @@ from odoo.exceptions import UserError
 _logger = logging.getLogger(__name__)
 
 GRAPH_LABEL_CACHE = {}  # model_name → graph_label
+
+
+def _cypher_structure(query):
+    """Returnera Cypher-frågan med kommentarer och strängliteraler borttagna.
+
+    Mönstervakter får bara läsa frågans STRUKTUR. Ett värde som skrivs in i
+    en literal (`SET n.name = 'feat(3way-match): ...'`) är data, inte syntax,
+    och får aldrig tolkas som ett nodmönster eller ett nyckelord.
+
+    Escaped quote (`\'`) ingår i literalen — `_cypher_value()` escapar
+    citattecken på det sättet (AGE:s parser följer inte SQL-standardens
+    `''`).
+    """
+    clean = re.sub(r'//[^\n]*', '', query)
+    clean = re.sub(r'/\*.*?\*/', '', clean, flags=re.S)
+    clean = re.sub(r"'(?:\\.|[^'\\])*'", "''", clean)
+    clean = re.sub(r'"(?:\\.|[^"\\])*"', '""', clean)
+    return clean
 
 
 class GraphNodeDefinition(models.Model):
@@ -744,6 +763,25 @@ class GraphExecutor(models.Model):
         import re as _re
         # MATCH följt av en nod utan kolon-typ: (n) eller (n {prop: 1})
         #
+        # FÄLLAN (fixad 2026-12-05): vakten läste RÅ fråga, inklusive
+        # strängliteraler. Ett mail med "match" i ämnet gjorde att
+        # `_upsert_node` avvisade sin egen giltiga MERGE:
+        #
+        #     MERGE (n:MailMessage {id: 20888})
+        #     SET n.name = 'You have been assigned to feat(3way-match): ...'
+        #
+        # `\bMATCH\b` (skiftlägesokänsligt) träffade ordet i ämnesraden,
+        # och parentesen i `(18.0.1.0.0 -> 18.0.1.1.0)` lästes som ett
+        # nodmönster utan label. Resultat: 2 av 12 648 MailMessage-poster
+        # "misslyckades" vid varje synk, `last_error` sattes på
+        # definitionen och Zabbix larmade — trots att ingen fråga någonsin
+        # var trasig. Samma ämne som innehöll `MATCH` gav dessutom en
+        # falsk träff mitt i ett fältnamn.
+        #
+        # Därför läses bara STRUKTUREN: literaler och kommentarer skalas
+        # bort först. Skyddet mot verkligt label-lösa frågor är oförändrat
+        # — de finns kvar i strukturen.
+        #
         # FÄLLAN (fixad 2026-12-03): stopplistan saknade MERGE. En fråga som
         #
         #     MATCH (source:OdooPartner {id: 1})
@@ -766,7 +804,7 @@ class GraphExecutor(models.Model):
         )
         for m in _re.finditer(
                 r'\bMATCH\b(.*?)(?=' + _CLAUSE_END + ')',
-                query, _re.I | _re.S):
+                _cypher_structure(query), _re.I | _re.S):
             body = m.group(1)
             for node in _re.finditer(r'\(\s*(\w+)?\s*([^)]*)\)', body):
                 var, rest = node.group(1) or '', node.group(2)

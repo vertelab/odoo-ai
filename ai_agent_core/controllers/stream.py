@@ -422,6 +422,34 @@ def _powerbox_composer_coworker(env, model):
     return coworker
 
 
+# ── API-nyckel-validering (delad) ──────────────────────────────────
+# Flyttad hit ur AIOpenAIAPI: AIStreamController.interrupt_respond
+# anropade self._check_api_key(), som inte finns på den klassen →
+# AttributeError på VARJE godkännande via /ai/interrupt/respond.
+# Fixad i källan 2026-12-07 (stream.py genereras härifrån).
+def _check_api_key_request():
+    """Validera API-nyckel ur Authorization-header (Bearer)."""
+    """Validate API key from Authorization header using Odoo's built-in
+    res.users.apikeys. Maps the key to a user and sets request.uid
+    so the AI runs with that user's permissions.
+    """
+    auth = request.httprequest.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None
+    key = auth[7:]
+
+    try:
+        user_id = request.env['res.users.apikeys'].sudo()._check_credentials(
+            scope='rpc', key=key)
+        if user_id:
+            request.update_env(user=user_id)
+            return request.env.user
+    except Exception:
+        pass  # best-effort: tyst fallback — se etiketteringsregeln
+
+    return None
+
+
 class AIStreamController(http.Controller):
     """Server-Sent Events endpoint for streaming AI responses."""
 
@@ -1828,7 +1856,7 @@ class AIStreamController(http.Controller):
             )
 
         def generate():
-            handler = _get_webui_handler(session_uuid)
+            handler = _handler_for_uuid(session_uuid)
             if not handler:
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
@@ -1878,7 +1906,7 @@ class AIStreamController(http.Controller):
         if not session_uuid or not response:
             return {"error": "Missing session_uuid or response"}
 
-        handler = _get_webui_handler(session_uuid)
+        handler = _handler_for_uuid(session_uuid)
         if not handler:
             return {"error": "No pending interrupt for this session"}
 
@@ -1892,7 +1920,7 @@ class AIStreamController(http.Controller):
         # `/ai/v1/tools/run` kräver. `ask`-svaret (en sträng) lämnas orört —
         # det är web-UI:ts egen kanal och har sin egen auth-modell.
         if isinstance(response, dict) and response.get('request_id'):
-            if not self._check_api_key():
+            if not _check_api_key_request():
                 return {"error": "Unauthorized"}
             request_id = str(response['request_id'])
             approved = response.get('approved') is True
@@ -2901,6 +2929,28 @@ def _register_specialist_tools(tools, specialists):
 
 def _get_webui_handler(session_uuid: str):
     return _webui_handlers.get(session_uuid)
+
+def _handler_for_uuid(session_uuid: str):
+    """Hämta handlern — skapa den om den inte finns i DENNA worker.
+
+    VARFÖR (HITL-B, 2026-12-07): `_webui_handlers` är in-process. Med 8
+    workers registrerar `/ai/v1/tools/run` begäran i worker A medan
+    `/ai/interrupt/poll` landar i worker B. B hade ingen handler alls och
+    svarade `done` direkt — anropet timade ut trots att ärendet fanns i
+    databasen. Handlern är numera bara ett tunt skal över DB, så den kan
+    skapas på begäran utan att något går förlorat.
+    """
+    handler = _handler_for_uuid(session_uuid)
+    if handler is not None:
+        return handler
+    from odoo.addons.ai_agent_core.core.interrupt import WebUIInterruptHandler
+    try:
+        handler = WebUIInterruptHandler(session_uuid, env=request.env)
+    except Exception:  # noqa: BLE001 — poll ska aldrig krascha på detta
+        return None
+    _register_webui_handler(session_uuid, handler)
+    return handler
+
 
 def _register_webui_handler(session_uuid: str, handler):
     _webui_handlers[session_uuid] = handler
@@ -4313,25 +4363,8 @@ class AIOpenAIAPI(http.Controller):
     """
 
     def _check_api_key(self):
-        """Validate API key from Authorization header using Odoo's built-in
-        res.users.apikeys. Maps the key to a user and sets request.uid
-        so the AI runs with that user's permissions.
-        """
-        auth = request.httprequest.headers.get('Authorization', '')
-        if not auth.startswith('Bearer '):
-            return None
-        key = auth[7:]
-
-        try:
-            user_id = request.env['res.users.apikeys'].sudo()._check_credentials(
-                scope='rpc', key=key)
-            if user_id:
-                request.update_env(user=user_id)
-                return request.env.user
-        except Exception:
-            pass  # best-effort: tyst fallback — se etiketteringsregeln
-
-        return None
+        """Tunn delegat — logiken ligger i _check_api_key_request()."""
+        return _check_api_key_request()
 
     @http.route('/ai/v1/models', type='http', auth='public',
                 methods=['GET'], csrf=False, sitemap=False)
@@ -4424,21 +4457,11 @@ class AIOpenAIAPI(http.Controller):
             wanted = [n.strip() for n in names.split(',') if n.strip()]
             domain.append(('name', 'in', wanted))
         elif coworker:
-            # Symmetri med /ai/v1/<coworker>/tools (pi-coworker-tool-sync §6).
-            # FÄLLAN (fixad 2026-11-25): denna route matchade bara på `name`
-            # eller numeriskt id. /tools matchar dessutom channel_alias, så
-            # en klient som skickade aliaset fick 404 här men 200 där —
-            # Pi:s skill-katalog blev tom utan att något loggades.
-            # `_resolve_coworker` hanterar namn, quest-<id>, channel_alias
-            # och name-slug; använd den i stället för egen sökning.
-            # Numeriskt id: `_resolve_coworker` tar `quest-<id>`, inte bart
-            # id — men den formen är dokumenterad och används av klienter.
-            # Behåll den därför explicit (pi-coworker-tool-sync §6).
+            cw = request.env['ai.coworker'].sudo()
             if coworker.isdigit():
-                rec = request.env['ai.coworker'].sudo().browse(
-                    int(coworker)).exists()
+                rec = cw.browse(int(coworker)).exists()
             else:
-                rec = self._resolve_coworker(coworker)
+                rec = cw.search([('name', '=', coworker)], limit=1)
             if not rec:
                 return Response(
                     json.dumps({'error': {
