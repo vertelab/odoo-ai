@@ -91,10 +91,47 @@
     <!-- Actions + Menu: Odoo Mind Workspace (separate surface)        -->
     <!-- ============================================================ -->
 
+    <!-- Sökvyerna nedan är skrivna för sina egna modeller: Odoo 18:s
+         `SearchModel._getDomain` läser `search_view_id` för att bygga
+         domänen, och en åtgärd som pekar på en sökvy med fält modellen
+         inte har kraschar i stället för att bara tappa ett filter. -->
+    <record id="view_workspace_para_container_search" model="ir.ui.view">
+        <field name="name">workspace.para.container.search</field>
+        <field name="model">workspace.para.container</field>
+        <field name="arch" type="xml">
+            <search string="PARA Containers">
+                <field name="name"/>
+                <field name="parent_id"/>
+                <field name="objective_id"/>
+                <filter name="kind_project" string="Projects"
+                        domain="[('kind','=','project')]"/>
+                <filter name="kind_area" string="Areas"
+                        domain="[('kind','=','area')]"/>
+                <filter name="kind_resource" string="Resources"
+                        domain="[('kind','=','resource')]"/>
+                <filter name="kind_archive" string="Archives"
+                        domain="[('kind','=','archive')]"/>
+                <separator/>
+                <filter name="suggested" string="Suggested (AI)"
+                        domain="[('state','=','suggested')]"/>
+                <filter name="active" string="Active"
+                        domain="[('state','=','active')]"/>
+                <separator/>
+                <filter name="group_kind" string="Kind"
+                        context="{'group_by':'kind'}"/>
+                <filter name="group_state" string="State"
+                        context="{'group_by':'state'}"/>
+                <filter name="group_parent" string="Parent"
+                        context="{'group_by':'parent_id'}"/>
+            </search>
+        </field>
+    </record>
+
     <record id="action_workspace_para" model="ir.actions.act_window">
         <field name="name">PARA</field>
         <field name="res_model">workspace.para.container</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_workspace_para_container_search"/>
         <field name="domain">[('user_id', '=', uid)]</field>
     </record>
 
@@ -102,6 +139,7 @@
         <field name="name">Agenda</field>
         <field name="res_model">ai.personal.goal</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_ai_personal_goal_search"/>
         <field name="domain">[('user_id', '=', uid), ('status', 'not in', ('cancelled',))]</field>
     </record>
 
@@ -109,6 +147,7 @@
         <field name="name">Inbox</field>
         <field name="res_model">ai.okf.concept</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_ai_okf_concept_search"/>
         <field name="domain">[('in_inbox', '=', True)]</field>
     </record>
 
@@ -116,6 +155,7 @@
         <field name="name">Approvals</field>
         <field name="res_model">mail.activity</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="mail.mail_activity_view_search"/>
         <field name="domain">[('user_id', '=', uid), ('date_deadline', '>=', context_today)]</field>
     </record>
 
@@ -123,6 +163,7 @@
         <field name="name">Search</field>
         <field name="res_model">ai.okf.concept</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_ai_okf_concept_search"/>
     </record>
 
     <!--
@@ -146,6 +187,7 @@
         <field name="name">Coworkers</field>
         <field name="res_model">ai.coworker</field>
         <field name="view_mode">kanban,list,form</field>
+        <field name="search_view_id" ref="ai_coworker_search"/>
     </record>
 
     <!-- Rotmenyn är dold för alla utom Settings-administratör
@@ -210,6 +252,7 @@ else:
         <field name="name">Coworker-katalog</field>
         <field name="res_model">ai.coworker</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="ai_coworker_search"/>
         <field name="domain">[('active', '=', True)]</field>
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">

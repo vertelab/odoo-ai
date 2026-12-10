@@ -93,11 +93,43 @@
         </field>
     </record>
 
+    <record id="view_workspace_activity_suggestion_search" model="ir.ui.view">
+        <field name="name">workspace.activity.suggestion.search</field>
+        <field name="model">workspace.activity.suggestion</field>
+        <field name="arch" type="xml">
+            <search string="Activity Suggestions">
+                <field name="summary"/>
+                <field name="detail"/>
+                <field name="user_id"/>
+                <field name="coworker_id"/>
+                <field name="personal_goal_id"/>
+                <field name="key_result_id"/>
+                <separator/>
+                <filter name="proposed" string="Proposed"
+                        domain="[('state','=','proposed')]"/>
+                <filter name="accepted" string="Accepted"
+                        domain="[('state','=','accepted')]"/>
+                <filter name="rejected" string="Rejected"
+                        domain="[('state','=','rejected')]"/>
+                <filter name="done" string="Done"
+                        domain="[('state','=','done')]"/>
+                <separator/>
+                <filter name="group_state" string="State"
+                        context="{'group_by':'state'}"/>
+                <filter name="group_source" string="Source"
+                        context="{'group_by':'source'}"/>
+                <filter name="group_coworker" string="Suggested by"
+                        context="{'group_by':'coworker_id'}"/>
+            </search>
+        </field>
+    </record>
+
     <!-- Agenda-action: förslag (proposed) + GAP-generering -->
     <record id="action_workspace_agenda_suggestions" model="ir.actions.act_window">
         <field name="name">Agenda — Initiativ</field>
         <field name="res_model">workspace.activity.suggestion</field>
         <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_workspace_activity_suggestion_search"/>
         <field name="domain">[('user_id', '=', uid), ('state', '=', 'proposed')]</field>
     </record>
 
