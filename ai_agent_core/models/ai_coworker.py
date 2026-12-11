@@ -11327,6 +11327,11 @@ class AICoworkerMonthlySummary(models.Model):
         
         Called at month rollover. Aggregates session_line data for the
         specified month (default: previous month).
+
+        Returns the contract shape (cron-task-result-ai D5/D6): one object
+        row per created summary and `count` = summaries created. A run that
+        created nothing returns `count = 0` — a completed run, not an
+        absence of measurement.
         """
         from datetime import date, timedelta
         if not month:
@@ -11340,7 +11345,7 @@ class AICoworkerMonthlySummary(models.Model):
         month_end = f'{year}-{int(m)+1}-01' if int(m) < 12 else f'{int(year)+1}-01-01'
 
         quests = self.env['ai.coworker'].search([('status', '=', 'active')])
-        created = 0
+        objects = []
         for quest in quests:
             # Check if summary already exists
             existing = self.search([
@@ -11380,7 +11385,7 @@ class AICoworkerMonthlySummary(models.Model):
             total_out = sum(l.token_output for l in lines)
             sessions = len(set(l.session_id.id for l in lines))
 
-            self.create({
+            summary = self.create({
                 'coworker_id': quest.id,
                 'month': month,
                 'total_sys_tokens': total_sys,
@@ -11391,11 +11396,20 @@ class AICoworkerMonthlySummary(models.Model):
                 'monthly_cap_mtokens': quest.monthly_cap_mtokens,
                 'budget_exhausted': quest.budget_exhausted,
             })
-            created += 1
+            objects.append({
+                'model': 'ai.coworker.monthly_summary', 'id': summary.id,
+                'role': 'created',
+            })
 
+        created = len(objects)
         _logger.info('Monthly summaries generated for %s: %d quests', month, created)
-        return created
-
+        return {
+            'result': {
+                'count': created,
+                'summary': '%d summaries for %s' % (created, month),
+            },
+            'objects': objects,
+        }
 
 class AICoworkerAgent(models.Model):
     _name = 'ai.coworker.agent'
