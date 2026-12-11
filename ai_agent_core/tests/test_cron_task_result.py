@@ -108,6 +108,50 @@ class TestOkfCronResult(ConfigParamGuardedCase):
         self.assertIn('by_model', metrics)
         self.assertGreaterEqual(metrics['queue_depth'], 1)
         self.assertIn('ai.personal.memory', metrics['by_model'])
+        self.assertIn('skipped_for_time', metrics)
+
+    def test_remaining_reflects_the_queue_not_the_time_budget(self):
+        """25 av 6 751 → remaining 6 726, inte 0 (D5).
+
+        En körning som inte hann igenom hela kön ska säga hur mycket som
+        återstår. Tidigare räknades bara `skipped_for_time`, så en körning
+        som tog 25 av tusentals rapporterade 0 — kön såg tom ut.
+        """
+        for i in range(30):
+            self._memory('Köpost %d.' % i)
+
+        outcome = self._cron(['ai.personal.memory'], batch_size=5)
+
+        depth = outcome['metrics']['queue_depth']
+        self.assertGreater(depth, 5, 'testet behöver en kö större än taket')
+        self.assertEqual(
+            outcome['result']['remaining'], depth - outcome['result']['count'],
+            'remaining ska vara kön minus det som blev klart')
+
+    def test_remaining_drops_by_what_the_run_completed(self):
+        """Kön minskar med exakt det varvet blev klart.
+
+        Om kön står still (samma poster varje varv) blir `remaining`
+        oförändrat — men det är en konsekvens av att `count` är 0, inte av
+        att räknaren är fel. Testet pinnar relationen: kön efter = kön före
+        minus det som blev klart.
+        """
+        for i in range(20):
+            self._memory('Köpost %d.' % i)
+
+        first = self._cron(['ai.personal.memory'], batch_size=3)
+        depth_before = first['metrics']['queue_depth']
+        done = first['result']['count']
+
+        self.assertEqual(
+            first['result']['remaining'], depth_before - done,
+            'remaining ska vara kön före minus det som blev klart')
+
+        second = self._cron(['ai.personal.memory'], batch_size=3)
+        self.assertEqual(
+            second['result']['remaining'],
+            second['metrics']['queue_depth'] - second['result']['count'],
+            'samma relation ska gälla varje varv')
 
     # ── 1.3: en post som kastar ──────────────────────────────────────
 
@@ -286,10 +330,14 @@ class TestOkfCronResult(ConfigParamGuardedCase):
         self.assertIsNone(tokens,
                           'en omöjlig mätning ska lämnas tom, inte påstå 0')
 
-    def test_tokens_are_zero_without_a_session(self):
-        """Ingen session → inga LLM-anrop kunde göras → 0 (D7)."""
-        self.assertEqual(
-            self.Mixin._okf_run_tokens(None, fields.Datetime.now()), 0)
+    def test_tokens_are_empty_without_a_session(self):
+        """Ingen session → ingen källa att mäta i → None, inte 0 (D4).
+
+        Att rapportera 0 hade påstått en mätning som aldrig kunde göras.
+        """
+        self.assertIsNone(
+            self.Mixin._okf_run_tokens(None, fields.Datetime.now()),
+            'utan session finns ingen källa — fältet ska vara tomt')
 
     def test_overlapping_run_inside_the_window_is_a_known_overestimate(self):
         """Två körningar i samma fönster räknar in varandras tokens.

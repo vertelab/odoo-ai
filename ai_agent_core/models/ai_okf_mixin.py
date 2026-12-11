@@ -1945,16 +1945,24 @@ class AIOkfMixin(models.AbstractModel):
                 'OKF cron: the time budget (%ss) ran out after %s records — '
                 '%s left for the next round',
                 time_budget, total, skipped_for_time)
+        # `remaining` speglar KÖN, inte tidsbudgeten (design D5). Kön mättes
+        # före loopen; det som blev klart dras av. En körning som tar 25 av
+        # 6 751 rapporterar 6 726 varje varv tills kön rör sig — det är
+        # avsiktligt, för att det ska synas att inget händer.
+        #
+        # `skipped_for_time` flyttas till `metrics`: det säger något om
+        # varvet (tidsbudgeten tog slut), inte om hur mycket som återstår.
         return {
             'result': {
                 'count': total,
-                'remaining': skipped_for_time,
+                'remaining': max(0, queue_depth - total),
                 'tokens': self._okf_run_tokens(
                     session, started, fields.Datetime.now()),
             },
             'metrics': {
                 'queue_depth': queue_depth,
                 'cap': cap,
+                'skipped_for_time': skipped_for_time,
                 'by_model': by_model,
             },
             'objects': objects,
@@ -1976,8 +1984,10 @@ class AIOkfMixin(models.AbstractModel):
             None  mätningen kunde INTE göras — fältet lämnas tomt, för
                   0 hade påstått en mätning som aldrig skedde
 
-        Ingen session (coworker_default_assistent saknas) → inga LLM-anrop
-        kunde göras → 0. En oläsbar session_line-modell → None.
+        Ingen session (coworker_default_assistent saknas) → None. Att
+        rapportera 0 hade påstått en mätning som aldrig kunde göras: det
+        fanns ingen session att mäta i. En oläsbar session_line-modell → None
+        (samma skäl).
 
         KÄND ÖVERSKATTNING: dashboardens manuella indexering anropar samma
         metod och samma session utanför cron-låset. Kör de två samtidigt
@@ -1986,7 +1996,9 @@ class AIOkfMixin(models.AbstractModel):
         en topp i `result_tokens`.
         """
         if not session:
-            return 0
+            # Ingen session = ingen källa att mäta i. 0 hade påstått en
+            # mätning som aldrig skedde (design D4).
+            return None
         if 'ai.coworker.session.line' not in self.env:
             _logger.warning(
                 'OKF cron: ai.coworker.session.line is missing — the token '

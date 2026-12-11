@@ -35,10 +35,19 @@ class AttributionBase(TransactionCase):
         })
 
     def _tool(self, name):
-        return self.Tool.create({
-            'name': name,
-            'description': 'Testverktyg %s' % name,
-        })
+        """Hämta eller skapa ett verktyg.
+
+        `ai.tool.name` är UNIQUE och de inbyggda verktygen seedas av
+        builtin_tools_seed.xml — `odoo_search` finns redan i databasen.
+        Att skapa den igen ger UniqueViolation, inte ett testvärde.
+        """
+        tool = self.Tool.search([('name', '=', name)], limit=1)
+        if not tool:
+            tool = self.Tool.create({
+                'name': name,
+                'description': 'Testverktyg %s' % name,
+            })
+        return tool
 
 
 @tagged('post_install', '-at_install')
@@ -102,7 +111,7 @@ class TestToolIdWrittenOnCreate(AttributionBase):
 
     def test_explicit_tool_id_is_respected(self):
         self._tool('odoo_search')
-        other = self._tool('other_tool')
+        other = self._tool('odoo_read')
         line = self.Line.create({
             'session_id': self.session.id,
             'role': 'tool',
