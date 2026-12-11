@@ -156,7 +156,12 @@
         <field name="res_model">mail.activity</field>
         <field name="view_mode">list,form</field>
         <field name="search_view_id" ref="mail.mail_activity_view_search"/>
-        <field name="domain">[('user_id', '=', uid), ('date_deadline', '>=', context_today)]</field>
+        <!-- FIX 2026-12-10: context_today är en FUNKTION, inte ett datum.
+             Utan () blir det en funktionsreferens som Domain.and() inte kan
+             utvärdera — och Odoos egen felhantering maskerar det som
+             "Cannot read properties of undefined (reading 'toString')".
+             Samma form som Odoo 18:s egen mail_activity_views.xml. -->
+        <field name="domain">[('user_id', '=', uid), ('date_deadline', '&gt;=', context_today().strftime('%Y-%m-%d'))]</field>
     </record>
 
     <record id="action_workspace_search" model="ir.actions.act_window">
