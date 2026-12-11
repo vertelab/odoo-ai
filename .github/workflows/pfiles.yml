@@ -7,4 +7,4 @@ on:
 
 jobs:
   pfiles:
-    uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v1
+    uses: vertelab/pfiles-ci/.github/workflows/pfiles.yml@v4
