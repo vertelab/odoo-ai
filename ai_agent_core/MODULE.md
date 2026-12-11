@@ -649,5 +649,20 @@ total (den ackumulerar sedan den skapades) och inte ett före/efter-delta
 Tre utfall: `0` = mätt, inga LLM-anrop · `N` = mätt · `None` = kunde inte
 mätas, fältet lämnas tomt.
 
+**Ingen session → `None`, inte 0.** Det finns ingen källa att mäta i, och 0
+hade påstått en mätning som aldrig kunde göras — samma regel som
+`last_result_tokens` och `eval_accuracy_trend` följer.
+
 Känd överskattning: två helt samtidiga körningar delar `create_date`-fönster
 och räknar in varandras tokens. Felet är alltid en överskattning.
+
+### `result.remaining` är kön, inte tidsbudgeten
+
+`remaining` är `queue_depth - count`: kön mätt före loopen, minus det varvet
+blev klart. Tidigare räknades bara `skipped_for_time` (hur många poster
+tidsbudgeten skar av), så en körning som tog 25 av 6 751 rapporterade 0 och
+kön såg tom ut.
+
+En körning som inte gör framsteg rapporterar samma `remaining` varje varv —
+det är avsiktligt: att kön står still ska synas. `skipped_for_time` ligger
+kvar i `metrics`, där det säger något om varvet snarare än om kön.

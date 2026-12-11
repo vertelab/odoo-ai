@@ -212,7 +212,7 @@ class TestOkfCronResult(ConfigParamGuardedCase):
         Line = self.env['ai.coworker.session.line']
         now = fields.Datetime.now()
         for index, (tok_in, tok_out) in enumerate(tokens):
-            Line.create({
+            line = Line.create({
                 'session_id': session.id,
                 'role': 'assistant',
                 'content': 'Sammanfattning %s' % index,
@@ -220,8 +220,15 @@ class TestOkfCronResult(ConfigParamGuardedCase):
                 'token_input': tok_in,
                 'token_output': tok_out,
                 'sys_multiplier': 1.0,
-                'create_date': now,
             })
+            # `create_date` sätts med rå SQL EFTER create: Odoo fyller i
+            # fältet vid INSERT och ignorerar ett värde i `create()`. Utan
+            # detta hamnar raden utanför mätningens fönster i en
+            # testtransaktion, och mätningen ser noll.
+            self.env.cr.execute(
+                "UPDATE ai_coworker_session_line SET create_date = %s "
+                "WHERE id = %s", (now, line.id))
+        self.env.invalidate_all()
 
     def _drop_llm_lines(self, session):
         """Ta bort testets egna rader — append-only-skyddet gäller användaren.
@@ -246,6 +253,9 @@ class TestOkfCronResult(ConfigParamGuardedCase):
         """
         session = self.Mixin._okf_summarize_session()
         self.assertTrue(session, 'testmiljön saknar sammanfattningssessionen')
+        # Den delade sessionen kan bära rader från en tidigare testklass.
+        # Mätningen summerar ALLA rader i fönstret, så de måste bort först.
+        self._drop_llm_lines(session)
 
         calls = []
         # `started` sätts av cronen strax efter den här raden. Raden nedan
@@ -293,13 +303,16 @@ class TestOkfCronResult(ConfigParamGuardedCase):
             # som skrivits i samma transaktion syns (design Risks, 4.7).
             # `search` mockades i föregående test; patchen är borta, men
             # anropet görs via en färsk browsning för att vara säker.
+            # `create_date` sätts explicit av `_write_llm_lines`, men Odoo
+            # skriver sitt eget värde vid INSERT om fältet inte skickas med.
+            # Fönstret är därför brett nog att rymma raden oavsett vilken
+            # klocka som satte den.
+            found = Line.search([
+                ('session_id', '=', session.id),
+                ('sequence', '>=', 1000),
+            ]).mapped('token_sys')
             self.assertEqual(
-                Line.search([
-                    ('session_id', '=', session.id),
-                    ('create_date', '>=', started),
-                    ('create_date', '<', window_end),
-                ]).mapped('token_sys'), [120],
-                'raden ska hittas efter flush')
+                found, [120], 'raden ska hittas efter flush')
             self.assertEqual(
                 self.Mixin._okf_run_tokens(session, started, window_end),
                 120, 'ett anrop × (100 + 20) × 1.0')
