@@ -8810,14 +8810,11 @@ class AICoworker(models.Model):
             try:
                 if 'ai.coworker.error' in self.env:
                     from odoo.addons.ai_agent_core.core.loop import (
-                        tool_history_triples)
+                        tool_history_triples, is_tool_error)
                     err_model = self.env['ai.coworker.error']
                     for t_name, t_preview, _t_call_id in tool_history_triples(
                             getattr(loop_obj, 'tool_history', None)):
-                        low = (t_preview or '').strip().lower()
-                        if low.startswith(('error:', 'search error:',
-                                           'fetch error:', 'no results found',
-                                           'nats ')):
+                        if is_tool_error(t_preview):
                             etype = ('search_error'
                                      if t_name == 'odoo_web_search'
                                      else 'tool_error')
@@ -10541,6 +10538,44 @@ class AICoworker(models.Model):
             'context': {'create': False},
         }
 
+    # ── Kaizen (kaizen-report-visibility 6.2) ──────────────────────────
+    # Antal veckorapporter för medarbetaren. Icke-lagrad av samma skäl som
+    # okf_concept_count: rapporten skapas av en cron och en lagrad räknare
+    # hade krävt invalidering över modellgränsen.
+    kaizen_report_count = fields.Integer(
+        'Kaizen', compute='_compute_kaizen_report_count',
+        help='Number of weekly kaizen reports for this coworker.')
+
+    @api.depends()
+    def _compute_kaizen_report_count(self):
+        Report = self.env['ai.kaizen.report']
+        for r in self:
+            r.kaizen_report_count = Report.search_count(
+                [('coworker_id', '=', r.id)])
+
+    def action_open_kaizen_reports(self):
+        """Öppna medarbetarens kaizen-rapporter (kaizen-report-visibility 6.1).
+
+        Samma mönster som `action_open_promotion_candidates`: ett explicit
+        id-filter i stället för ett domänuttryck. Här finns ingen beräkning
+        bakom — men ett id-filter gör att knappen och listan garanterat visar
+        samma mängd, och ett tomt filter ger en tom lista (rätt svar för en
+        medarbetare som ännu inte har någon rapport) i stället för ett fel.
+        """
+        self.ensure_one()
+        reports = self.env['ai.kaizen.report'].search([
+            ('coworker_id', '=', self.id),
+        ])
+        return {
+            'name': _('Kaizen: %(name)s', name=self.name),
+            'type': 'ir.actions.act_window',
+            'res_model': 'ai.kaizen.report',
+            'view_mode': 'list,form',
+            'views': [[False, 'list'], [False, 'form']],
+            'domain': [('id', 'in', reports.ids)],
+            'context': {'create': False},
+        }
+
     @api.model
     def _cron_run_evals(self):
         """cron.task entry point: kör veckans eval-fall per medarbetare.
@@ -11292,11 +11327,6 @@ class AICoworkerMonthlySummary(models.Model):
         
         Called at month rollover. Aggregates session_line data for the
         specified month (default: previous month).
-
-        Returns the contract shape (cron-task-result-ai D5/D6): one object
-        row per created summary and `count` = summaries created. A run that
-        created nothing returns `count = 0` — a completed run, not an
-        absence of measurement.
         """
         from datetime import date, timedelta
         if not month:
@@ -11310,7 +11340,7 @@ class AICoworkerMonthlySummary(models.Model):
         month_end = f'{year}-{int(m)+1}-01' if int(m) < 12 else f'{int(year)+1}-01-01'
 
         quests = self.env['ai.coworker'].search([('status', '=', 'active')])
-        objects = []
+        created = 0
         for quest in quests:
             # Check if summary already exists
             existing = self.search([
@@ -11350,7 +11380,7 @@ class AICoworkerMonthlySummary(models.Model):
             total_out = sum(l.token_output for l in lines)
             sessions = len(set(l.session_id.id for l in lines))
 
-            summary = self.create({
+            self.create({
                 'coworker_id': quest.id,
                 'month': month,
                 'total_sys_tokens': total_sys,
@@ -11361,20 +11391,10 @@ class AICoworkerMonthlySummary(models.Model):
                 'monthly_cap_mtokens': quest.monthly_cap_mtokens,
                 'budget_exhausted': quest.budget_exhausted,
             })
-            objects.append({
-                'model': 'ai.coworker.monthly_summary', 'id': summary.id,
-                'role': 'created',
-            })
+            created += 1
 
-        created = len(objects)
         _logger.info('Monthly summaries generated for %s: %d quests', month, created)
-        return {
-            'result': {
-                'count': created,
-                'summary': '%d summaries for %s' % (created, month),
-            },
-            'objects': objects,
-        }
+        return created
 
 
 class AICoworkerAgent(models.Model):

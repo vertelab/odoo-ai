@@ -201,6 +201,16 @@
                                 <span class="o_stat_text">kandidater</span>
                             </div>
                         </button>
+                        <!-- Veckorapporter (kaizen-report-visibility 6.2).
+                             Rapporten har funnits sedan kaizen-eval-
+                             learning-loop men har aldrig varit nåbar i
+                             gränssnittet. Räknaren är ett compute-fält av
+                             samma skäl som Odoo Mind-räknaren: rapporten
+                             skapas av en cron. -->
+                        <button name="action_open_kaizen_reports" class="oe_stat_button" type="object" icon="fa-line-chart"
+                                help="Weekly kaizen reports for this coworker: errors, response times, tool statistics and improvement proposals.">
+                            <field name="kaizen_report_count" widget="statinfo" string="Kaizen"/>
+                        </button>
                     </div>
 
                     <div class="oe_title d-flex align-items-start">

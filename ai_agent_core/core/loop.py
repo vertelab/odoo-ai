@@ -45,6 +45,29 @@ _logger = logging.getLogger(__name__)
 # glida isär.
 DEFAULT_MAX_ROUNDS = 20
 
+#: Prefix som gör ett verktygsresultat till ett FEL.
+#:
+#: EN definition, två konsumenter: felloggen (`ai.coworker.error`, skriven i
+#: ai_coworker.py) och veckorapportens verktygsstatistik
+#: (`ai.kaizen.report.tool_stats`). Två listor som beskriver samma sak
+#: kommer att divergera — och då säger felloggen och rapporten olika saker
+#: om samma vecka.
+#:
+#: Jämförelsen sker mot `preview.strip().lower()`, så prefixen skrivs i
+#: gemener.
+TOOL_ERROR_PREFIXES = (
+    'error:',
+    'search error:',
+    'fetch error:',
+    'no results found',
+    'nats ',
+)
+
+
+def is_tool_error(preview):
+    """Är ett verktygsresultat ett fel? (EN sanning för alla konsumenter.)"""
+    return (preview or '').strip().lower().startswith(TOOL_ERROR_PREFIXES)
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------

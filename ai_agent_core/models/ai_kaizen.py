@@ -67,12 +67,197 @@ class AIKaizenReport(models.Model):
         help='Per-department nudge effectiveness data: '
              '{department: {nudge_type: {delivered, opened, converted, trend}}}')
 
+    # ── Veckostatistik (kaizen-report-visibility 2.1–2.4) ──────────────
+    # Beräknas ur session-lines vid visning, inte när rapporten skapas.
+    # Varför compute och inte lagrade fält: en rapport läses ofta veckor
+    # senare, och rader skrivs även efter veckans slut (sena retry-anrop,
+    # Pi:s delta-persistering). Ett lagrat fält hade varit en ögonblicksbild
+    # som tyst driver isär från raderna. Fönstret är sju dagar och
+    # `_PERF_INDEXES` har (coworker_id, create_date) — frågan är indexerad.
+    #
+    # 0.0 betyder INTE MÄTT, inte "noll sekunder" — samma princip som
+    # `eval_accuracy_trend` och `first_visible_token_seconds`.
+    p50_visible_seconds = fields.Float(
+        'p50 Time to First Visible Token (s)', digits=(12, 3),
+        compute='_compute_week_statistics', store=False,
+        help='Median seconds to the first VISIBLE token, over the lines that '
+             'measured it. 0 = nothing measured. A turn that reasons for 40 s '
+             'looks fast in this number — use p50_turn_seconds for delivery.')
+    p95_visible_seconds = fields.Float(
+        'p95 Time to First Visible Token (s)', digits=(12, 3),
+        compute='_compute_week_statistics', store=False,
+        help='95th percentile of the same measure. The tail is what the user '
+             'remembers. 0 = nothing measured.')
+    p50_turn_seconds = fields.Float(
+        'p50 Turn Duration (s)', digits=(12, 3),
+        compute='_compute_week_statistics', store=False,
+        help='Median wall-clock time from a user line to the assistant line '
+             'that answers it. This is DELIVERY time, not perceived wait — '
+             'shown beside p50_visible_seconds because one alone misleads.')
+    measured_line_count = fields.Integer(
+        'Measured Lines', compute='_compute_week_statistics', store=False,
+        help='How many lines carried a timing measurement. A percentile over '
+             'three samples is the maximum of three, not a percentile — the '
+             'view uses this to decide whether to show the numbers at all.')
+    finish_reason_breakdown = fields.Json(
+        'Outcome Breakdown', compute='_compute_week_statistics', store=False,
+        help='Sessions per finish_reason within the week: '
+             '{"stop": 38, "tool_calls": 5, ...}. Readable even when no '
+             'finding fired.')
+    tool_stats = fields.Json(
+        'Tool Statistics', compute='_compute_week_statistics', store=False,
+        help='Per tool_name: {calls, errors, error_rate, p50_seconds, '
+             'tokens}. Grouped on the tool_name STRING, so an empty tool_id '
+             'does not make the statistics wrong.')
+
+    # ── Fynd-trösklar (kaizen-report-visibility 3.1) ───────────────────
+    # Klasskonstanter, samma mönster som `VERIFICATION_THRESHOLD` på
+    # ai.kaizen.finding: en tröskel ska gå att läsa och motivera, inte gömma
+    # sig i ett uttryck — och den ska gå att testa utan att mocka data i
+    # exakt rätt storlek.
+    #
+    # 20 % och 5 anrop: 1 fel av 3 är 33 %, men säger ingenting.
+    TOOL_ERROR_RATE_THRESHOLD = 0.20
+    TOOL_MIN_CALLS = 5
+    # 30 s p95: en användare som väntar en halv minut på var tjugonde tur
+    # märker det. 10 mätpunkter: en p95 ur tre sampel är maximum, inte en
+    # percentil.
+    SLOW_P95_SECONDS = 30.0
+    SLOW_MIN_SAMPLES = 10
+
     @api.depends('coworker_id.name', 'week_start')
     def _compute_display_name(self):
         for r in self:
             quest_name = r.coworker_id.name if r.coworker_id else '?'
             week = r.week_start.isoformat() if r.week_start else '?'
             r.display_name = f'Kaizen: {quest_name} — vecka {week}'
+
+    # ── Veckostatistik (kaizen-report-visibility 2.1–2.4) ──────────────
+
+    @staticmethod
+    def _percentile(values, pct):
+        """Percentil med linjär interpolering (samma som `percentile_cont`).
+
+        Görs i Python, inte i SQL: `ai_agent_core` är domän-ren och äger inte
+        `ai_coworker_session_line` — rå SQL mot en annan modells tabell hade
+        brutit den gränsen. Veckans rader hämtas ändå för `_gather_week_data`.
+
+        Tom lista → 0.0 (inte mätt).
+        """
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        if len(ordered) == 1:
+            return float(ordered[0])
+        pos = (len(ordered) - 1) * (pct / 100.0)
+        low = int(pos)
+        high = min(low + 1, len(ordered) - 1)
+        frac = pos - low
+        return float(ordered[low] + (ordered[high] - ordered[low]) * frac)
+
+    def _week_lines(self):
+        """Veckans rader för rapportens coworker (alla, även informative).
+
+        `informative=True`-rader är spårbarhet (per-agent usage), inte
+        budget — men de bär `agent_id` och ska synas i statistiken. De har
+        `role='assistant'` och `content` som börjar med "[agent] tokens",
+        så de kan inte förväxlas med verktygsanrop.
+        """
+        self.ensure_one()
+        if not self.coworker_id or not self.week_start or not self.week_end:
+            return self.env['ai.coworker.session.line']
+        start = datetime.combine(self.week_start, datetime.min.time())
+        end = datetime.combine(self.week_end, datetime.max.time())
+        return self.env['ai.coworker.session.line'].search([
+            ('coworker_id', '=', self.coworker_id.id),
+            ('create_date', '>=', start),
+            ('create_date', '<=', end),
+        ])
+
+    @api.depends('coworker_id', 'week_start', 'week_end')
+    def _compute_week_statistics(self):
+        """Fyll veckans statistikfält ur session-lines.
+
+        En hämtning, flera mått. `0` betyder INTE MÄTT genomgående — vyn
+        utelämnar raden hellre än att påstå "0 s".
+        """
+        for report in self:
+            lines = report._week_lines()
+
+            # 2.1 — svarstider. Bara rader som faktiskt mätte något.
+            visible = [l.first_visible_token_seconds for l in lines
+                       if (l.first_visible_token_seconds or 0) > 0]
+            report.p50_visible_seconds = self._percentile(visible, 50)
+            report.p95_visible_seconds = self._percentile(visible, 95)
+            report.measured_line_count = len(visible)
+
+            # 2.2 — leveranstid per tur: user-rad → nästa assistant-rad,
+            # i `sequence`-ordning (inte create_date-ordning — två rader kan
+            # ha samma tidsstämpel, men sekvensen är unik per session).
+            turn_seconds = []
+            by_session = {}
+            for line in lines.sorted(lambda l: (l.session_id.id, l.sequence)):
+                by_session.setdefault(line.session_id.id, []).append(line)
+            for session_lines in by_session.values():
+                pending_user = None
+                for line in session_lines:
+                    if line.role == 'user':
+                        pending_user = line
+                    elif (line.role == 'assistant' and pending_user is not None
+                          and line.create_date and pending_user.create_date):
+                        delta = (line.create_date
+                                 - pending_user.create_date).total_seconds()
+                        if delta >= 0:
+                            turn_seconds.append(delta)
+                        pending_user = None
+            report.p50_turn_seconds = self._percentile(turn_seconds, 50)
+
+            # 2.3 — utfallsfördelning. Räknas ur sessionernas typade
+            # finish_reason, så den går att läsa även när inget fynd utlöstes.
+            sessions = self.env['ai.coworker.session'].search([
+                ('coworker_id', '=', report.coworker_id.id),
+                ('create_date', '>=', datetime.combine(
+                    report.week_start, datetime.min.time())),
+                ('create_date', '<=', datetime.combine(
+                    report.week_end, datetime.max.time())),
+            ])
+            breakdown = {}
+            for s in sessions:
+                if s.finish_reason:
+                    breakdown[s.finish_reason] = (
+                        breakdown.get(s.finish_reason, 0) + 1)
+            report.finish_reason_breakdown = breakdown
+
+            # 2.4 — verktygsstatistik. Grupperas på `tool_name` (strängen),
+            # inte `tool_id`: fältet får vara tomt utan att statistiken blir
+            # felaktig (session-line-dimensions fyller det senare).
+            from odoo.addons.ai_agent_core.core.loop import is_tool_error
+            stats = {}
+            for line in lines:
+                if line.role != 'tool' or not line.tool_name:
+                    continue
+                key = line.tool_name.strip().lower()
+                entry = stats.setdefault(key, {
+                    'calls': 0, 'errors': 0, 'error_rate': 0.0,
+                    'p50_seconds': 0.0, 'tokens': 0,
+                    '_durations': [],
+                })
+                entry['calls'] += 1
+                if is_tool_error(line.content):
+                    entry['errors'] += 1
+                entry['tokens'] += ((line.token_input or 0)
+                                    + (line.token_output or 0))
+                # Verktygets egen varaktighet finns inte som fält; vi mäter
+                # turen (user → tool-rad). Det är den tid användaren väntade
+                # på att verktyget skulle bli klart, vilket är vad som syns.
+                if line.first_tool_seconds:
+                    entry['_durations'].append(line.first_tool_seconds)
+            for entry in stats.values():
+                entry['error_rate'] = (
+                    entry['errors'] / entry['calls'] if entry['calls'] else 0.0)
+                entry['p50_seconds'] = self._percentile(
+                    entry.pop('_durations'), 50)
+            report.tool_stats = stats
 
     def generate_weekly_report(self, quest=None):
         """Cron: generate kaizen reports for all (or one) active quests.
@@ -134,6 +319,18 @@ class AIKaizenReport(models.Model):
             return False  # No activity, skip
 
         # Calculate trends
+        #
+        # Trendnycklarna sätts ALLTID — även när förra veckan saknas eller
+        # var tom. Tidigare sattes de bara i `if`-grenen, och
+        # `_analyze_findings` läser `data['cost_trend']` ovillkorligt: en
+        # medarbetare i sin första vecka fick KeyError, hela analysen
+        # svaldes av `except` i `_create_report_for_quest`, och rapporten
+        # skrevs med NOLL fynd. Tyst — felet syntes bara som en WARNING.
+        # Mätt 2026-12-11: ny coworker → 'cost_trend' i loggen, 0 findings.
+        # 0.0 = ingen jämförelse gjord, inte "oförändrat".
+        week_data['session_trend'] = 0.0
+        week_data['cost_trend'] = 0.0
+        week_data['error_trend'] = 0.0
         if prev_data and prev_data['session_count']:
             week_data['session_trend'] = _trend(
                 week_data['session_count'], prev_data['session_count'])
@@ -386,7 +583,74 @@ class AIKaizenReport(models.Model):
         if retention:
             findings.append(retention)
 
+        # Verktygs- och svarstidsregler (kaizen-report-visibility 3.2/3.3).
+        # Båda läser rapportens compute-fält — samma siffror som vyn visar,
+        # så ett fynd aldrig kan påstå något annat än tabellen bredvid det.
+        findings.extend(self._tool_findings(report))
+        slow = self._slow_response_finding(report)
+        if slow:
+            findings.append(slow)
+
         return findings
+
+    def _tool_findings(self, report):
+        """Ett fynd per verktyg med hög felkvot (3.2).
+
+        Trösklarna är avsiktligt höga (20 % och 5 anrop): 1 fel av 3 är
+        33 %, men säger ingenting om verktyget — det säger att det kördes
+        tre gånger. Fyndet är ett FÖRSLAG (status='pending'), precis som
+        alla andra kaizen-fynd.
+        """
+        findings = []
+        for tool_name, stats in (report.tool_stats or {}).items():
+            calls = stats.get('calls', 0)
+            rate = stats.get('error_rate', 0.0)
+            if calls < self.TOOL_MIN_CALLS or rate <= self.TOOL_ERROR_RATE_THRESHOLD:
+                continue
+            errors = stats.get('errors', 0)
+            findings.append({
+                'severity': 'medium',
+                'category': 'error',
+                'finding': (
+                    f"The tool '{tool_name}' failed in {errors} of {calls} "
+                    f"calls ({rate:.0%})"),
+                'recommendation': (
+                    f"Review the {tool_name} calls that failed — the "
+                    'arguments and the error text are on the tool lines. A '
+                    'tool that fails one call in five is not a model problem.'),
+                'evidence': (
+                    f"tool={tool_name}, calls={calls}, errors={errors}, "
+                    f"error_rate={rate:.3f}"),
+            })
+        return findings
+
+    def _slow_response_finding(self, report):
+        """Fynd när p95-svarstiden är lång (3.3).
+
+        Tyst när för få rader är mätta: en p95 ur tre mätpunkter är den
+        högsta av tre, inte en percentil. `measured_line_count` bär det
+        antalet, så grinden är mätbar och inte en gissning.
+        """
+        if report.measured_line_count < self.SLOW_MIN_SAMPLES:
+            return None
+        if report.p95_visible_seconds <= self.SLOW_P95_SECONDS:
+            return None
+        return {
+            'severity': 'medium',
+            'category': 'performance',
+            'finding': (
+                f"Every twentieth answer waited "
+                f"{report.p95_visible_seconds:.0f} s for the first visible "
+                f"token (p95)"),
+            'recommendation': (
+                'Check the slowest turns: a turn that reasons before '
+                'answering shows up here while p50 looks fine. Consider a '
+                'faster model for routine tasks, or fewer rounds per turn.'),
+            'evidence': (
+                f"p95_visible_seconds={report.p95_visible_seconds:.1f}, "
+                f"p50_visible_seconds={report.p50_visible_seconds:.1f}, "
+                f"measured_lines={report.measured_line_count}"),
+        }
 
     def _retention_backlog_finding(self):
         """Fynd när eftersläpningen av utgångna koncept växer (6.2/6.3).
@@ -491,6 +755,56 @@ class AIKaizenReport(models.Model):
                 }),
             })
 
+    def _render_statistics(self):
+        """Statistikavsnittet i `report_text` (4.1/4.2).
+
+        Returnerar en lista av rader, eller tom lista när inget finns att
+        visa. Varje del utelämnas för sig: en vecka kan ha verktygsdata men
+        ingen svarstidsmätning, och då ska bara verktygen visas.
+        """
+        self.ensure_one()
+        lines = []
+
+        # Svarstider — bara om något faktiskt mättes.
+        if self.measured_line_count:
+            parts = [f"p50 {self.p50_visible_seconds:.1f} s",
+                     f"p95 {self.p95_visible_seconds:.1f} s"]
+            if self.p50_turn_seconds:
+                parts.append(f"hela turen {self.p50_turn_seconds:.1f} s")
+            lines.append("## ⏱️ Svarstider")
+            lines.append(f"- {' · '.join(parts)} "
+                         f"({self.measured_line_count} mätta turer)")
+
+        # Utfallsfördelning — läsbar även när inget fynd utlöstes.
+        breakdown = self.finish_reason_breakdown or {}
+        if breakdown:
+            total = sum(breakdown.values()) or 1
+            lines.append("")
+            lines.append("## 🎯 Utfall")
+            for reason, count in sorted(breakdown.items(),
+                                        key=lambda kv: -kv[1]):
+                pct = count / total * 100
+                # ⚠️ på de utfall som ser friska ut men inte är det
+                # (utfall-och-tokenmatning 5.6).
+                flag = ' ⚠️' if reason in ('max_rounds', 'length') else ''
+                lines.append(f"- {reason}: {count} ({pct:.0f}%){flag}")
+
+        # Verktyg — topp 5 på anrop, med felkvot.
+        tool_stats = self.tool_stats or {}
+        if tool_stats:
+            lines.append("")
+            lines.append("## 🔧 Verktyg")
+            ordered = sorted(tool_stats.items(),
+                             key=lambda kv: -kv[1].get('calls', 0))[:5]
+            for name, s in ordered:
+                rate = s.get('error_rate', 0.0)
+                flag = ' ⚠️' if rate > self.TOOL_ERROR_RATE_THRESHOLD else ''
+                lines.append(
+                    f"- {name}: {s.get('calls', 0)} anrop, "
+                    f"{rate:.0%} fel{flag}")
+
+        return lines
+
     def _render_report(self):
         """Render kaizen report as text."""
         self.ensure_one()
@@ -517,6 +831,18 @@ class AIKaizenReport(models.Model):
         if self.eval_accuracy_trend:
             lines.append(
                 f"- Eval-accuracy: {self.eval_accuracy_trend:.0%}")
+
+        # ── Statistik (kaizen-report-visibility 4.1/4.2) ────────────────
+        # Läser SAMMA compute-fält som form-vyn, inte `week_data`-dictet.
+        # Annars kan notisen och posten säga olika saker om samma vecka —
+        # och den som bara läser notisen ser då fel tal.
+        #
+        # Svarstider utelämnas helt när inget är mätt (4.2): "0 s" är en
+        # lögn om att något gick snabbt. Samma regel som fältets help-text.
+        stats = self._render_statistics()
+        if stats:
+            lines.append("")
+            lines.extend(stats)
 
         # Findings by severity
         findings = self.finding_ids.sorted('severity', reverse=True)

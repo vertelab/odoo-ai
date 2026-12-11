@@ -8832,14 +8832,11 @@ class AICoworker(models.Model):
             try:
                 if 'ai.coworker.error' in self.env:
                     from odoo.addons.ai_agent_core.core.loop import (
-                        tool_history_triples)
+                        tool_history_triples, is_tool_error)
                     err_model = self.env['ai.coworker.error']
                     for t_name, t_preview, _t_call_id in tool_history_triples(
                             getattr(loop_obj, 'tool_history', None)):
-                        low = (t_preview or '').strip().lower()
-                        if low.startswith(('error:', 'search error:',
-                                           'fetch error:', 'no results found',
-                                           'nats ')):
+                        if is_tool_error(t_preview):
                             etype = ('search_error'
                                      if t_name == 'odoo_web_search'
                                      else 'tool_error')
@@ -10560,6 +10557,44 @@ class AICoworker(models.Model):
             'view_mode': 'list,form',
             'views': [[False, 'list'], [False, 'form']],
             'domain': [('id', 'in', candidates.ids)],
+            'context': {'create': False},
+        }
+
+    # ── Kaizen (kaizen-report-visibility 6.2) ──────────────────────────
+    # Antal veckorapporter för medarbetaren. Icke-lagrad av samma skäl som
+    # okf_concept_count: rapporten skapas av en cron och en lagrad räknare
+    # hade krävt invalidering över modellgränsen.
+    kaizen_report_count = fields.Integer(
+        'Kaizen', compute='_compute_kaizen_report_count',
+        help='Number of weekly kaizen reports for this coworker.')
+
+    @api.depends()
+    def _compute_kaizen_report_count(self):
+        Report = self.env['ai.kaizen.report']
+        for r in self:
+            r.kaizen_report_count = Report.search_count(
+                [('coworker_id', '=', r.id)])
+
+    def action_open_kaizen_reports(self):
+        """Öppna medarbetarens kaizen-rapporter (kaizen-report-visibility 6.1).
+
+        Samma mönster som `action_open_promotion_candidates`: ett explicit
+        id-filter i stället för ett domänuttryck. Här finns ingen beräkning
+        bakom — men ett id-filter gör att knappen och listan garanterat visar
+        samma mängd, och ett tomt filter ger en tom lista (rätt svar för en
+        medarbetare som ännu inte har någon rapport) i stället för ett fel.
+        """
+        self.ensure_one()
+        reports = self.env['ai.kaizen.report'].search([
+            ('coworker_id', '=', self.id),
+        ])
+        return {
+            'name': _('Kaizen: %(name)s', name=self.name),
+            'type': 'ir.actions.act_window',
+            'res_model': 'ai.kaizen.report',
+            'view_mode': 'list,form',
+            'views': [[False, 'list'], [False, 'form']],
+            'domain': [('id', 'in', reports.ids)],
             'context': {'create': False},
         }
 

@@ -273,6 +273,15 @@ from . import test_provider_resolution
 from . import test_session_accounting
 from . import test_tool_history_consumers
 
+# kaizen-report-visibility: veckostatistiken räknas ur session-lines vid
+# visning (compute, inte lagrat). Utan testet är det bara ett påstående att
+# percentilerna hoppar över omätta rader.
+from . import test_kaizen_statistics
+
+# session-line-dimensions: agent/skill/verktyg på raden. Fälten fanns men
+# fylldes aldrig — testerna bevakar att de nu fylls där det är sant.
+from . import test_session_line_attribution
+
 # provider-transient-retry: klassificering + backoff + retry mitt i stream.
 # Utan dessa tester är retryn osynlig — den enda retry som fanns satt på
 # anslutningen och kunde inte se svarskroppen (se ändringens proposal).

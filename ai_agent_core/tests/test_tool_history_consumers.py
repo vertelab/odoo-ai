@@ -131,7 +131,8 @@ class TestErrorLoggingSurvivesTriples(TransactionCase):
         if 'ai.coworker.error' not in self.env:
             self.skipTest('ai.coworker.error saknas i denna installation')
 
-        from odoo.addons.ai_agent_core.core.loop import tool_history_triples
+        from odoo.addons.ai_agent_core.core.loop import (
+            tool_history_triples, is_tool_error)
 
         session = self.env['ai.coworker.session'].create({
             'name': 'A9 error logging test',
@@ -146,9 +147,7 @@ class TestErrorLoggingSurvivesTriples(TransactionCase):
         err_model = self.env['ai.coworker.error']
         created = 0
         for t_name, t_preview, _call_id in tool_history_triples(history):
-            low = (t_preview or '').strip().lower()
-            if low.startswith(('error:', 'search error:', 'fetch error:',
-                               'no results found', 'nats ')):
+            if is_tool_error(t_preview):
                 etype = ('search_error'
                          if t_name == 'odoo_web_search' else 'tool_error')
                 err_model.create({
@@ -164,3 +163,39 @@ class TestErrorLoggingSurvivesTriples(TransactionCase):
         self.assertEqual(len(rows), 2)
         types = sorted(rows.mapped('error_type'))
         self.assertEqual(types, ['search_error', 'tool_error'])
+
+
+@tagged('ai_core', 'post_install', '-at_install')
+class TestToolErrorPrefixes(TransactionCase):
+    """EN definition av "vad är ett verktygsfel" (kaizen-report-visibility 1.2).
+
+    Prefixlistan fanns tidigare på tre ställen: felloggen i ai_coworker.py,
+    ett test, och (efter ändringen) kaizen-rapportens verktygsstatistik. Tre
+    kopior divergerar — och då säger felloggen och veckorapporten olika saker
+    om samma vecka. Nu finns EN konstant i core/loop.py.
+    """
+
+    def test_all_prefixes_are_errors(self):
+        from odoo.addons.ai_agent_core.core.loop import (
+            TOOL_ERROR_PREFIXES, is_tool_error)
+        self.assertEqual(len(TOOL_ERROR_PREFIXES), 5,
+                         'prefixlistan ska ha fem poster')
+        for prefix in TOOL_ERROR_PREFIXES:
+            self.assertTrue(
+                is_tool_error(prefix + 'something went wrong'),
+                'prefixet %r ska klassas som fel' % prefix)
+
+    def test_success_is_not_an_error(self):
+        from odoo.addons.ai_agent_core.core.loop import is_tool_error
+        self.assertFalse(is_tool_error('found 3 records'))
+        self.assertFalse(is_tool_error('{"id": 7, "name": "X"}'))
+
+    def test_case_and_whitespace_insensitive(self):
+        from odoo.addons.ai_agent_core.core.loop import is_tool_error
+        self.assertTrue(is_tool_error('  ERROR: boom  '))
+        self.assertTrue(is_tool_error('Search Error: timeout'))
+
+    def test_empty_and_none_are_not_errors(self):
+        from odoo.addons.ai_agent_core.core.loop import is_tool_error
+        self.assertFalse(is_tool_error(''))
+        self.assertFalse(is_tool_error(None))

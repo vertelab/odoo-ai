@@ -13,6 +13,10 @@ from datetime import timedelta
 #: klippunkter ser ut som en bugg.
 PREVIEW_LENGTH = 120
 
+#: Cache för `_lookup_tool_id`: {(dbname, uid): {tool_name: tool_id|False}}.
+#: Per process, nycklad per databas+användare. Se metoden för varför.
+_TOOL_ID_CACHE = {}
+
 
 class AICoworkerSessionLine(models.Model):
     _name = 'ai.coworker.session.line'
@@ -405,11 +409,60 @@ class AICoworkerSessionLine(models.Model):
             return vals
         return dict(vals, content_hash=self._content_hash(vals))
 
+    # ── Attribuering (session-line-dimensions 1.1/1.2) ─────────────────
+    # `tool_id` fylls här, inte i de tre anropsställena: en plats fångar
+    # alla vägar, även framtida (design D3). Fältet är metadata — det
+    # påverkar ingen budget (se specen utfall-och-tokenmatning).
+    #
+    # Uppslaget cachas per request: `create()` är het väg (mätt: 34 866
+    # rader i en session), och en fråga per verktygsrad hade varit en
+    # N+1 mot en tabell som ändras en gång i veckan.
+    @api.model
+    def _lookup_tool_id(self, tool_name):
+        """Slå upp `ai.tool` på namn. False när verktyget inte är känt.
+
+        Ett okänt verktyg (Pi-lokalt, tredjepart) är inte ett fel: raden
+        skrivs ändå, med tomt `tool_id`. Att gissa vore värre än tomt.
+
+        Cachen är per `env` (dvs per transaktion/request) och nycklas på
+        `env.cr.dbname + env.uid` så två samtidiga användare inte delar
+        uppslag. `ai.tool` ändras när en modul installeras, inte under en
+        turs skrivning — en request-livstid är rätt fönster.
+        """
+        name = (tool_name or '').strip()
+        if not name:
+            return False
+        key = (self.env.cr.dbname, self.env.uid)
+        cache = _TOOL_ID_CACHE.get(key)
+        if cache is None:
+            cache = {}
+            _TOOL_ID_CACHE[key] = cache
+        if name not in cache:
+            try:
+                tool = self.env['ai.tool'].sudo().search(
+                    [('name', '=', name)], limit=1)
+                cache[name] = tool.id or False
+            except Exception:
+                # Uppslaget får aldrig fälla turen.
+                return False
+        return cache[name]
+
+    @api.model
+    def _with_tool_id(self, vals):
+        """Sätt `tool_id` på verktygsrader när det inte redan är satt."""
+        if vals.get('role') != 'tool' or vals.get('tool_id'):
+            return vals
+        tool_id = self._lookup_tool_id(vals.get('tool_name'))
+        if not tool_id:
+            return vals
+        return dict(vals, tool_id=tool_id)
+
     @api.model_create_multi
     def create(self, vals_list):
         return super().create([
-            self._with_content_hash(
-                self._strip_nul(self._normalize_informative(v)))
+            self._with_tool_id(
+                self._with_content_hash(
+                    self._strip_nul(self._normalize_informative(v))))
             for v in vals_list])
 
     def write(self, vals):
