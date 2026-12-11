@@ -313,7 +313,7 @@
                 <field name="agent_id" optional="hide"/>
                 <field name="tool_id" optional="hide"/>
                 <field name="tool_name" optional="hide"/>
-                <field name="skill_id" optional="hide"/>
+                <field name="skill_ids" widget="many2many_tags" optional="hide"/>
                 <field name="model_real" optional="hide"/>
                 <field name="reasoning" optional="hide"/>
                 <field name="rounds" optional="hide"/>
@@ -343,7 +343,7 @@
                             <field name="role" readonly="1"/>
                             <field name="create_date" readonly="1"/>
                             <field name="agent_id" readonly="1"/>
-                            <field name="skill_id" readonly="1"/>
+                            <field name="skill_ids" widget="many2many_tags" readonly="1"/>
                         </group>
                         <group>
                             <field name="tool_id" readonly="1"/>

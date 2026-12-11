@@ -38,6 +38,11 @@ class KaizenStatisticsBase(TransactionCase):
         # En tidpunkt mitt i veckan som raderna läggs på.
         cls.inside = datetime(2026, 12, 3, 12, 0, 0)
 
+    def setUp(self):
+        super().setUp()
+        # UNIQUE(session_id, sequence) kräver unika sekvenser per session.
+        self._seq = 1
+
     def _report(self):
         return self.Report.create({
             'coworker_id': self.coworker.id,
@@ -58,8 +63,13 @@ class KaizenStatisticsBase(TransactionCase):
         Rå SQL är den enda vägen — samma metod som test_injection_semantic
         använder för att lägga koncept i ett tidsfönster.
         """
+        # Sekvensen måste vara unik per session (UNIQUE(session_id,
+        # sequence)). Ett fast 10 fick plats så länge constrainten saknades
+        # — den finns nu, och rätt beteende är att krocka.
+        seq = self._seq
+        self._seq += 1
         line = self.Line.create(dict(
-            {'session_id': session.id, 'role': role, 'sequence': 10},
+            {'session_id': session.id, 'role': role, 'sequence': seq},
             **vals))
         stamp = when or self.inside
         self.env.cr.execute(
@@ -241,18 +251,36 @@ class TestToolStats(KaizenStatisticsBase):
         self.assertEqual(stats['errors'], 6)
         self.assertAlmostEqual(stats['error_rate'], 6 / 31, places=3)
 
-    def test_grouping_works_without_tool_id(self):
+    def test_grouping_works_with_and_without_tool_id(self):
+        """Grupperingen står på `tool_name`, inte `tool_id`.
+
+        Sedan session-line-dimensions fyller `tool_id` på kända verktyg —
+        men statistiken får inte BERO på det: ett Pi-lokalt verktyg saknas
+        i `ai.tool` och ska ändå räknas. Testar båda fallen.
+        """
         session = self._session()
         for _ in range(3):
             self._line(session, role='tool', tool_name='odoo_search',
                        content='found 3 records')
+        for _ in range(2):
+            self._line(session, role='tool', tool_name='pi_local_tool',
+                       content='ok')
 
         report = self._report()
         self.assertIn('odoo_search', report.tool_stats)
         self.assertEqual(report.tool_stats['odoo_search']['calls'], 3)
-        # tool_id är tomt (session-line-dimensions fyller det senare)
-        self.assertFalse(session.session_line_ids.filtered(
-            lambda l: l.tool_name == 'odoo_search').tool_id)
+        # Ett verktyg utanför registret räknas ändå.
+        self.assertIn('pi_local_tool', report.tool_stats)
+        self.assertEqual(report.tool_stats['pi_local_tool']['calls'], 2)
+
+        # Känt verktyg har fått tool_id; okänt har det inte.
+        lines = session.session_line_ids
+        self.assertTrue(lines.filtered(
+            lambda l: l.tool_name == 'odoo_search').tool_id,
+            'känt verktyg ska ha tool_id')
+        self.assertFalse(lines.filtered(
+            lambda l: l.tool_name == 'pi_local_tool').tool_id,
+            'okänt verktyg ska lämnas tomt')
 
     def test_tool_without_errors_still_listed(self):
         session = self._session()

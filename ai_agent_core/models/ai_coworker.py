@@ -8,6 +8,12 @@ from odoo import SUPERUSER_ID
 
 _logger = logging.getLogger(__name__)
 
+#: Senast injicerade skills per coworker-id (session-line-dimensions 3.4).
+#: `_build_pi_instruction` fyller den, anroparen läser den direkt efter och
+#: skriver listan på assistentraden. En dict och inte ett returvärde: varje
+#: befintlig anropare förväntar en sträng, och en tuple hade brutit dem.
+_INJECTED_SKILLS = {}
+
 
 def _quest_is_accessible(quest, user):
     """Check if a user can access a quest via the web chat.
@@ -6133,22 +6139,40 @@ class AICoworker(models.Model):
         except Exception:
             return 'unknown channel'
 
-    def _build_pi_instruction(self, session=None):
+    def _build_pi_instruction(self, session=None, prompt=''):
         """Bygg system_prompt_add för externa klienter (openai_api-vägen).
 
         Kombinerar:
         1. Statisk instruktion från init_type.pi_instruction (överst)
         2. Coworkerns tillgängliga verktyg (tool_ids → namn + beskrivning)
-        3. Coworkerns skills (skill_ids → namn + trigger)
+        3. Skill-KATALOGEN (vilka som finns)
+        3b. Skill-INJEKTIONEN (vilka som faktiskt laddas för denna prompt)
         4. Session-kontext (kostnadskontext-status) om session ges
 
         Returnerar markdown-sträng (eller '' om inget). Tyst no-op vid fel.
         Gäller ENBART init-typen openai_api — andra init-typer orkestrerar
         som förut.
+
+        ── Varför `prompt` (session-line-dimensions 3.4) ────────────────
+        `_pi_skills_to_load()` rankade prompten mot skillsens
+        trigger_keywords och returnerade topp-3 — men hade INGEN anropare,
+        så listan kastades aldrig (den byggdes aldrig). Katalogen nedan
+        lovade dessutom "skills aktiveras automatiskt när användarens
+        meddelande matchar deras trigger-nyckelord", vilket bara
+        `/skill-namn` uppfyllde.
+
+        Nu rankas prompten, de matchande skillsen injiceras som
+        instruktioner, och listan sparas på assistentraden — så
+        `skill_ids` säger vad som FAKTISKT laddades, inte vad som fanns.
+
+        Anroparen får listan via `self._last_injected_skill_ids` (sätts här,
+        läses direkt efter). Ett returvärde som tuple hade brutit varje
+        befintlig anropare som förväntar en sträng.
         """
         try:
             self.ensure_one()
             parts = []
+            _INJECTED_SKILLS[self.id] = []
 
             # 1. Statisk instruktion från openai_api-init-typen
             oai = self.init_type_ids.filtered(
@@ -6181,6 +6205,32 @@ class AICoworker(models.Model):
                     '(Load via /skill:name if pi has them locally, otherwise '
                     'follow the instructions in the answers.)\n'
                     + '\n'.join(skill_lines))
+
+            # 3b. Skill-INJEKTION (session-line-dimensions 3.4): de skills
+            #     som prompten faktiskt matchar, med sin recipe_text.
+            #     Katalogen ovan säger VILKA som finns; det här säger vilka
+            #     som gäller för just den här frågan — och listan sparas på
+            #     raden så `skill_ids` blir sann.
+            injected = []
+            if prompt:
+                names = self._pi_skills_to_load(prompt_text=prompt)
+                if names:
+                    by_name = {s.name: s for s in skills}
+                    blocks = []
+                    for name in names:
+                        skill = by_name.get(name)
+                        if not skill:
+                            continue
+                        injected.append(skill.id)
+                        recipe = (skill.recipe_text or '').strip()
+                        if recipe:
+                            blocks.append(
+                                f'### {skill.name}\n{recipe}')
+                    if blocks:
+                        parts.append(
+                            '## Skills loaded for this request\n'
+                            + '\n\n'.join(blocks))
+            _INJECTED_SKILLS[self.id] = injected
 
             # 4. Session-kontext
             if session:
@@ -6247,11 +6297,17 @@ class AICoworker(models.Model):
                     if t.strip()
                 ]
                 hits = [t for t in triggers if t in ptext] if ptext else []
-                # Poäng: antal träffar, sedan prioritet, sedan namn (stabilt)
-                scored.append((len(hits), s.priority or 0, s.name, s.name))
-            # Skills med träffar först (fallande), sedan prioritet, sedan namn
-            scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
-            matched = [name for hits, _prio, name, _n in scored if hits > 0]
+                # Poäng: antal träffar, sedan namn (stabilt).
+                #
+                # `s.priority` fanns här fram till 2026-12-11 och kastade
+                # AttributeError — fältet finns inte på ai.skill. Felet
+                # svaldes av `except` nedan, så metoden returnerade alltid
+                # [] och hade därför ingen anropare. Det var orsaken till
+                # att skill-attribuering aldrig kunde bli sann.
+                scored.append((len(hits), s.name))
+            # Skills med träffar först (fallande), sedan namn (stabilitet)
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            matched = [name for hits, name in scored if hits > 0]
             if matched:
                 return matched[:limit]
             # Ingen trigger-träff: behåll gamla beteendet (första pi-kompatibla)
@@ -8883,7 +8939,12 @@ class AICoworker(models.Model):
                             'token_input': _in,
                             'token_output': _out,
                             'model_real': _model,
-                            'skill_id': agent.skill_ids[:1].id if agent.skill_ids else False,
+                            # session-line-dimensions 3.3: skill_id →
+                            # skill_ids (M2M). Den här raden är en
+                            # per-agent-tokenrad, inte en tur som injicerade
+                            # skills — agentens EGNA skills är det närmaste
+                            # sanna värdet, och det är flera möjliga.
+                            'skill_ids': [(6, 0, agent.skill_ids.ids)],
                             # Spårbarhet, inte budget (utfall-och-tokenmatning
                             # 5.4): tokens ingår redan i den aggregerade
                             # session-totalen — raden får aldrig räknas igen.

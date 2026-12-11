@@ -391,6 +391,23 @@ class AIOpenAPIController(http.Controller):
             system_prompt = (system_prompt or '') + \
                 self._cost_context_prompt_block(coworker, _session)
 
+            # Klientstyrning (D7) + skill-injektion (session-line-dimensions
+            # 3.4). MÅSTE ske FÖRE run_with_history: injektionen lägger de
+            # matchande skillsens recipe_text i systemprompten, och listan
+            # som returneras sparas på assistentraden så `skill_ids` säger
+            # vad som faktiskt laddades.
+            _injected_skill_ids = []
+            try:
+                pi_instr = coworker._build_pi_instruction(
+                    _session, prompt=prompt)
+                from odoo.addons.ai_agent_core.models.ai_coworker import (
+                    _INJECTED_SKILLS)
+                _injected_skill_ids = _INJECTED_SKILLS.get(coworker.id, []) or []
+                if pi_instr:
+                    system_prompt = system_prompt + '\n\n' + pi_instr
+            except Exception as e:
+                _logger.warning('pi_instruction failed: %s', e)
+
             # Återskapa Message-historik från klientens konversation
             # (bevarar assistant-tool_calls + tool-resultat som par).
             history = self._body_to_messages(messages or [])
@@ -457,13 +474,28 @@ class AIOpenAPIController(http.Controller):
             input_t = getattr(result, 'input_tokens', estimated_tokens)
             output_t = getattr(result, 'output_tokens', len(response_text) // 4)
 
-            # Klientstyrning (D7): system_prompt_add + skill_to_load
+            # Attribuering (session-line-dimensions 3.4): spara de skills
+            # som injicerades på turens assistentrad. Fältet är metadata och
+            # påverkar ingen budget. Best-effort — attribueringen får aldrig
+            # fälla svaret.
+            if _injected_skill_ids:
+                try:
+                    _line = _session.session_line_ids.filtered(
+                        lambda l: l.role == 'assistant')[-1:]
+                    if _line:
+                        _line.sudo().write(
+                            {'skill_ids': [(6, 0, _injected_skill_ids)]})
+                except Exception as e:
+                    _logger.warning(
+                        'injected skill attribution failed: %s', e)
+
+            # Klientstyrning (D7): skill_to_load skickas i svaret så
+            # klienten kan ladda den lokalt. Instruktionen byggdes ovan
+            # (före loopen) — den här delen är bara svarsmetadata.
             try:
-                pi_instr = coworker._build_pi_instruction(_session)
                 skill_to_load = coworker._pi_skill_to_load()
             except Exception as e:
-                _logger.warning('pi_instruction failed: %s', e)
-                pi_instr = ''
+                _logger.warning('pi_skill_to_load failed: %s', e)
                 skill_to_load = ''
 
             return Response(json.dumps({

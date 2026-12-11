@@ -3434,12 +3434,30 @@ def _turn_reasoning(state):
     return ''.join(state.get('thinking_text') or [])
 
 
+def _sole_agent_id(env, session_id):
+    """Agentens id när coworkern har exakt en aktiv agent, annars None.
+
+    Attribueringen får aldrig gissa (session-line-dimensions D4): en
+    coworker med flera agenter vet inte vilken som svarade om ingen
+    delegering skedde. `None` → fältet lämnas tomt.
+    """
+    try:
+        session = env['ai.coworker.session'].sudo().browse(int(session_id))
+        if not session.exists():
+            return None
+        agents = session.coworker_id.agent_ids.mapped('agent_id').filtered(
+            lambda a: a.active)
+        return agents.id if len(agents) == 1 else None
+    except Exception:
+        return None
+
+
 def _persist_stream_answer(env, session_id, answer, reasoning='',
                            finish_reason='', error='', token_input=0,
                            token_output=0, model_real='', cached_tokens=0,
                            rounds=0, round_inputs=None,
                            source_urls='', debug_info='', tool_calls='',
-                           timing=None):
+                           timing=None, agent_id=None):
     """Persistera turens avslutande assistantsvar server-side.
 
     Servern är garanten (web-ui-stream-turn-persistens 2.1): klienten kan
@@ -3533,6 +3551,13 @@ def _persist_stream_answer(env, session_id, answer, reasoning='',
             'debug_info': (debug_info or '').strip() or False,
             'tool_calls': (tool_calls or '').strip() or False,
         }
+        # Attribuering (session-line-dimensions 2.1/2.2): agenten fylls
+        # när den är KÄND — vid delegering, eller när coworkern har exakt
+        # en aktiv agent. Okänd lämnas tom; att defaulta till "första
+        # agenten" hade gjort fältet till en position i en lista som ser
+        # ut som data.
+        if agent_id:
+            line_vals['agent_id'] = int(agent_id)
         # Tidsmåtten (kanalprestanda D3): bara när en dict gavs. `timing=None`
         # lämnar fälten på sina default (0) — samma beteende som före
         # ändringen, så alla befintliga anropsplatser är oförändrade.
@@ -3684,6 +3709,11 @@ def _finalize_stream_turn(dbname, uid, context, session_id, full_response,
                     tool_calls=_tool_calls_json(state.get('loop_obj')),
                     model_real=state.get('model_real', '') or '',
                     cached_tokens=state.get('cached_tokens', 0) or 0,
+                    # Attribuering (session-line-dimensions 2.2): agenten
+                    # är känd bara när coworkern har EXAKT en aktiv agent.
+                    # Två agenter utan delegering = okänt, och då lämnas
+                    # fältet tomt (specen: gissa aldrig).
+                    agent_id=_sole_agent_id(_env, session_id),
                     # Tidsmåtten (kanalprestanda 2.3). `_stream()` sätter
                     # state['timing'] när den är klar; kopplar klienten ner
                     # före det räknas måtten här ur den delade

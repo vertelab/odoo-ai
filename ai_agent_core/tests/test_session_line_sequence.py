@@ -64,8 +64,13 @@ class TestSessionLineSequenceUnique(TransactionCase):
             'content': 'same sequence, other session',
             'sequence': 1,
         })
+        # Räknat PER SESSION, inte globalt: i en driftdatabas finns
+        # hundratals andra rader med sequence=1, och ett globalt
+        # search_count mäter dem också (mätt: 172 i stället för 2).
         self.assertEqual(
-            self.Line.search_count([('sequence', '=', 1)]), 2)
+            self.Line.search_count([
+                ('sequence', '=', 1),
+                ('session_id', 'in', (self.session | other).ids)]), 2)
 
     def test_constraint_is_declared(self):
         """Strukturell grind: constrainten får inte tas bort tyst."""

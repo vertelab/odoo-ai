@@ -90,16 +90,26 @@ class AICoworkerSessionLine(models.Model):
     # Vilken agent/roll/skill/tool som producerade denna rad — för spårning
     # per agent & modell samt smartknappar från ai.agent/ai.tool/ai.skill.
     agent_id = fields.Many2one('ai.agent', string='Agent', index=True,
-        help='The agent that produced this message line. Filled on '
-             'multi-agent delegation (path A) and on single-assistant lines '
-             'where the agent is known.')
-    skill_id = fields.Many2one('ai.skill', string='Skill', index=True,
-        help='The skill that was built or tested on this message line, where '
-             'that is known (e.g. from the agent skill or a skill session '
-             'context).')
+        help='The agent that produced this line, when it is KNOWN: on '
+             'delegation, or when the coworker has exactly one active agent. '
+             'EMPTY means the agent is unknown (e.g. a coworker with several '
+             'agents and no delegation) — it is never defaulted to "the '
+             'first agent", because that would look like data.')
+    skill_ids = fields.Many2many(
+        'ai.skill', 'ai_session_line_skill_rel', 'line_id', 'skill_id',
+        string='Skills',
+        help='The skills that were actually injected into the prompt for this '
+             'turn. A turn can carry several (the injection ranks up to 3). '
+             'EMPTY means either "no skills were injected" or "this path does '
+             'not report them" — never "we picked the first one". On the Pi '
+             'path Odoo does not build the prompt and therefore does not know '
+             'which skills Pi loaded; the field is left empty rather than '
+             'filled with the coworker skill catalogue.')
     tool_id = fields.Many2one('ai.tool', string='Tool', index=True,
-        help='The tool that was called (on tool lines). Filled from tool_name '
-             'against ai.tool so that ai.tool can list its messages.')
+        help='The tool that was called, on tool lines. Filled from tool_name '
+             'against ai.tool when the line is created, so ai.tool can list '
+             'its messages. EMPTY when the tool name is not in the ai.tool '
+             'register (e.g. a Pi-local tool) — the line is still written.')
     sequence = fields.Integer('Order', default=10)
     role = fields.Selection([
         ('user', 'User'),
