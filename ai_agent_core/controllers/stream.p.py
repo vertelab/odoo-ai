@@ -6868,7 +6868,13 @@ class AIOpenAIAPI(http.Controller):
                     # HELA transaktionen — och `sess.exists()` på nästa rad
                     # gav HTTP 500. Savepointen rullar tillbaka bara
                     # spårraden; verktygssvaret består.
-                    with self.env.cr.savepoint():
+                    # `request.env`, inte `self.env`: metoden ligger i en
+                    # http.Controller (AIOpenAIAPI) som inte har något
+                    # `.env`. `self.env` kastade AttributeError och då
+                    # skrevs ALDRIG spårraden — felet syntes bara som en
+                    # WARNING "could not write the tool trace" (mätt
+                    # 2026-12-12: 3 gånger i drift på session 31466).
+                    with request.env.cr.savepoint():
                         _trace_tool_calls(sess, tool_calls, results)
                 except Exception as _trace_err:
                     _logger.warning(
