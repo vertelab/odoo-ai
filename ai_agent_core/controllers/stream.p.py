@@ -6891,6 +6891,16 @@ class AIOpenAIAPI(http.Controller):
                     _logger.warning(
                         'tools/run: could not write the tool trace '
                         '(session %s): %s', sess.id, _trace_err)
+                    # Transaktionen kan ha aborterats av savepointen sjalv
+                    # (InFailedSqlTransaction nar den redan var trasig).
+                    # Utan aterstallning kraschar `sess.exists()` nedan och
+                    # hela svaret blir 500 -- sparet far aldrig falla
+                    # verktygssvaret. Matt 2026-12-12: ett anrop gav
+                    # "current transaction is aborted" -> HTTP 500.
+                    try:
+                        request.env.cr.rollback()
+                    except Exception:
+                        pass
             # #endif
 
             # `session_uuid` krävs av godkännandekanalen: klienten pollar
