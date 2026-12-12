@@ -5799,11 +5799,22 @@ class AIOpenAIAPI(http.Controller):
                 tool_history = [
                     (tc.name, json.dumps(tc.arguments)[:200])
                     for tc in (response.tool_calls or [])]
-                _persist_session(
-                    tool_env, _sess, response_text,
+                # Savepoint + retry (2026-12-12): den här vägen anropade
+                # `_persist_session` DIREKT, utan det skydd `/ai/stream`
+                # har. Två samtidiga /ai/v1/chat/completions-anrop mot
+                # samma session gav därför
+                #
+                #   ERROR: could not serialize access due to concurrent
+                #   update   (UPDATE ai_coworker_session ... token_input)
+                #
+                # Mätt 2026-12-12 07:39: 3 gånger i rad på session 31466 —
+                # tokenräknaren tappades. Nu samma väg som /ai/stream.
+                _persist_session_with_retry(
+                    tool_env.cr, tool_env, _sess, response_text,
                     getattr(response, 'input_tokens', 0),
                     getattr(response, 'output_tokens', 0),
-                    model_ref, tool_history, messages=messages)
+                    model_ref, tool_history, messages,
+                    _persist_session)
                 # Sessionsnamn (session-title steg B): döp sessionen till EN
                 # mening i bakgrunden. Steg A (första prompten) har redan
                 # gett ett namn — detta uppgraderar det när konversationen
