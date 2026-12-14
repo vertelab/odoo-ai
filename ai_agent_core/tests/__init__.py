@@ -300,3 +300,9 @@ from . import test_discuss_channel_membership
 # räknare och tokens i kontraktsformen (cron_tick `_parse_result`), i
 # stället för att returnera en summa eller ingenting.
 from . import test_cron_task_result
+
+# hitl-approval-channel-recursion: `_handler_for_uuid` anropade sig själv →
+# oändlig rekursion → /ai/interrupt/poll svarade 500 → godkännandekanalen för
+# /ai/v1/tools/run död (odoo_call_method/odoo_unlink nekades alltid). Utan
+# dessa tester kan självanropet smyga tillbaka obemärkt.
+from . import test_handler_for_uuid_recursion

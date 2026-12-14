@@ -2940,7 +2940,7 @@ def _handler_for_uuid(session_uuid: str):
     databasen. Handlern är numera bara ett tunt skal över DB, så den kan
     skapas på begäran utan att något går förlorat.
     """
-    handler = _handler_for_uuid(session_uuid)
+    handler = _get_webui_handler(session_uuid)
     if handler is not None:
         return handler
     from odoo.addons.ai_agent_core.core.interrupt import WebUIInterruptHandler
