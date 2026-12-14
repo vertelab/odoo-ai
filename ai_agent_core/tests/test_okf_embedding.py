@@ -11,12 +11,24 @@ markeringen (`embedding_state`) och att en efterfyllnad faktiskt ändrar
 databasen.
 """
 
+from contextlib import ExitStack as _ExitStack
 from unittest.mock import patch
 
 from odoo.tests import common, tagged
 
 import logging
 _logger = logging.getLogger(__name__)
+
+
+
+def mock_response(status, payload=None, text=''):
+    """Minimal requests-liknande respons för `_embedding_post`-testerna."""
+    from unittest.mock import MagicMock
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = text or ('{"data": []}' if payload is None else str(payload))
+    resp.json.return_value = payload
+    return resp
 
 
 @tagged('okf', 'post_install', '-at_install')
@@ -126,6 +138,38 @@ class TestEmbeddingProduction(common.TransactionCase):
             result = provider._get_embedding_batch(
                 model='text-embedding-3-small', inputs=['a', 'b', 'c'])
         self.assertEqual(result, [None, None, None])
+
+    def test_embedding_post_returns_body_on_200(self):
+        """Ett 200-svar med vektor ska returneras — och anropet göras EN gång.
+
+        Regress (87ada557): returen `return resp.json()` togs bort när
+        permanenta HTTP-fel slutade retryas. HTTP 200 föll igenom loopen och
+        `raise last_error` kastade TypeError ("exceptions must derive from
+        BaseException") — inga vektorer kunde skapas alls.
+        """
+        provider = self.Provider.search([], limit=1)
+        if not provider:
+            self.skipTest('ingen provider i testdatabasen')
+        vec = [0.1] * 1024
+        resp = mock_response(200, {"data": [{"index": 0, "embedding": vec}]})
+        with patch('requests.post', return_value=resp) as post:
+            data = provider._embedding_post(
+                'http://test.invalid/v1/embeddings', {}, {})
+        self.assertEqual(post.call_count, 1, '200 ska inte göras om')
+        self.assertEqual(data['data'][0]['embedding'], vec)
+
+    def test_embedding_post_retries_429(self):
+        """429 är transient: tre försök, sedan fel till anroparen."""
+        provider = self.Provider.search([], limit=1)
+        if not provider:
+            self.skipTest('ingen provider i testdatabasen')
+        resp = mock_response(429, None, text='{"error":"rate limit"}')
+        with patch('requests.post', return_value=resp) as post, \
+                patch('time.sleep'):
+            with self.assertRaises(Exception):
+                provider._embedding_post(
+                    'http://test.invalid/v1/embeddings', {}, {})
+        self.assertEqual(post.call_count, 3)
 
     def test_validate_embedding_rejects_wrong_dimension(self):
         """Fel dimension ska underkännas — annars blir kolumnen korrupt tyst."""
@@ -258,6 +302,12 @@ class TestEmbeddingBackfill(common.TransactionCase):
         stack.enter_context(patch.object(
             type(self.env['ai.provider']), '_get_embedding',
             return_value=vec))
+        # Efterfyllnaden kör batch-vägen först (okf-embedding-backfill-batch
+        # D2). Utan denna mock skulle den föreslås att gå på riktiga
+        # nätverket — och falla tillbaka på `_get_embedding`-mocken.
+        stack.enter_context(patch.object(
+            type(self.env['ai.provider']), '_get_embedding_batch',
+            side_effect=lambda *a, **kw: [vec] * len(kw.get('inputs') or [])))
         return stack
 
     def test_backfill_fills_pending_and_clears_marker(self):
@@ -333,8 +383,21 @@ class TestEmbeddingBackfill(common.TransactionCase):
             'embedding_state': 'pending',
         })
 
-        with patch.object(type(self.env['ai.provider']), '_get_embedding',
-                          return_value=None):
+        with _ExitStack() as stack:
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_provider',
+                return_value=self.env['ai.provider'].create({
+                    'name': 'Test-embedding-provider-fail',
+                    'provider_type': 'bifrost',
+                    'can_embed': True,
+                    'api_key': 'test-key',
+                })))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding',
+                return_value=None))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding_batch',
+                side_effect=lambda *a, **kw: [None] * len(kw.get('inputs') or [])))
             self.env['ai.okf.concept']._okf_cron_backfill_embeddings(batch_size=50)
 
         concept.invalidate_recordset()
@@ -362,3 +425,132 @@ class TestEmbeddingBackfill(common.TransactionCase):
 
         concept.invalidate_recordset()
         self.assertEqual(concept.embedding_state, 'skipped')
+
+    # ── okf-embedding-backfill-batch ──
+
+    def test_backfill_uses_one_batch_call(self):
+        """20 väntande koncept ska ge ETT batch-anrop, inte 20.
+
+        Mätt i drift: efterfyllnaden tog 35 s för 20 rader (ett anrop per
+        koncept). Samma 20 texter i ett anrop är ~0,5 s.
+        """
+        from contextlib import ExitStack
+        vec = [0.4] * 1024
+        keys = ['test.batch_call.%02d' % i for i in range(20)]
+        for key in keys:
+            self.Concept.create({
+                'artifact_type_id': self.atype.id,
+                'scope': 'company',
+                'concept_key': key,
+                'title': 'Batch',
+                'summary': 'Text ' + key,
+                'owner_company_id': self.company.id,
+                'embedding_state': 'pending',
+            })
+        provider = self.env['ai.provider'].create({
+            'name': 'Test-batch-provider',
+            'provider_type': 'bifrost',
+            'can_embed': True,
+            'api_key': 'test-key',
+        })
+        calls = []
+
+        def fake_batch(*a, **kw):
+            inputs = kw.get('inputs') or []
+            calls.append(len(inputs))
+            return [vec] * len(inputs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_provider',
+                return_value=provider))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding_batch',
+                side_effect=fake_batch))
+            filled = self.env['ai.okf.concept']._okf_cron_backfill_embeddings(
+                batch_size=20)
+
+        self.assertEqual(len(calls), 1, 'ett batch-anrop för tjugo texter')
+        self.assertEqual(calls[0], 20)
+        self.assertGreaterEqual(filled, 20)
+
+    def test_backfill_skips_superseded_rows(self):
+        """En superseded-rad får inte äta kön (id lägre än alla aktuella)."""
+        old = self.Concept.create({
+            'artifact_type_id': self.atype.id,
+            'scope': 'company',
+            'concept_key': 'test.backfill.old_superseded',
+            'title': 'Gammal rad',
+            'summary': 'Ska inte plockas upp',
+            'owner_company_id': self.company.id,
+            'embedding_state': 'pending',
+        })
+        # `superseded` ligger utanför Selection (det sattes före 2026-10-26),
+        # så värdet kan bara finnas i data som skrivits direkt i SQL. Testet
+        # skriver därför samma sak.
+        self.env.cr.execute(
+            "UPDATE ai_okf_concept SET status = 'superseded' WHERE id = %s",
+            [old.id])
+        self.env.invalidate_all()
+        new = self.Concept.create({
+            'artifact_type_id': self.atype.id,
+            'scope': 'company',
+            'concept_key': 'test.backfill.actual_after_old',
+            'title': 'Aktuell rad',
+            'summary': 'Ska plockas upp',
+            'owner_company_id': self.company.id,
+            'embedding_state': 'pending',
+        })
+        with self._patch_embedding([0.3] * 1024):
+            filled = self.env['ai.okf.concept']._okf_cron_backfill_embeddings(
+                batch_size=20)
+        old.invalidate_recordset()
+        new.invalidate_recordset()
+        self.assertGreaterEqual(filled, 1)
+        self.assertEqual(new.embedding_state, 'ready')
+        self.assertEqual(old.embedding_state, 'pending',
+                         'superseded-raden ska inte röras av efterfyllnaden')
+
+    def test_backfill_stops_on_rate_limit(self):
+        """En 429 avbryter körningen — inga fler anrop i samma tick."""
+        from contextlib import ExitStack
+        self.Concept.create({
+            'artifact_type_id': self.atype.id,
+            'scope': 'company',
+            'concept_key': 'test.backfill.rate_limited.1',
+            'title': 'Limit 1',
+            'summary': 'Text',
+            'owner_company_id': self.company.id,
+            'embedding_state': 'pending',
+        })
+        provider = self.env['ai.provider'].create({
+            'name': 'Test-ratelimit-provider',
+            'provider_type': 'bifrost',
+            'can_embed': True,
+            'api_key': 'test-key',
+        })
+        calls = []
+
+        def fake_batch(*a, **kw):
+            calls.append(1)
+            return [None] * len(kw.get('inputs') or [])
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_provider',
+                return_value=provider))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding_batch',
+                side_effect=fake_batch))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_rate_limited',
+                return_value=True))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding',
+                side_effect=AssertionError(
+                    'per-koncept-anrop ska inte goras nar kvoten ar slut')))
+            self.env['ai.okf.concept']._okf_cron_backfill_embeddings(
+                batch_size=20)
+
+        self.assertEqual(len(calls), 1,
+                         'enbart det inledande batch-anropet')

@@ -22,6 +22,12 @@ _logger = logging.getLogger(__name__)
 # PostgreSQL-vektorlängd (standardiserad — beslut: text-embedding-3-small @ 1024d)
 EMBEDDING_DIM = 1024
 
+# Tak för antalet texter i ett embedding-batch-anrop. Samma värde som
+# `ai.okf.mixin.OKF_EMBED_BATCH_MAX` — konceptet ärver inte mixinen, så
+# konstanten måste finnas även här. Bifrost tog 256 i ett anrop i mätningen
+# 2026-10-08, men gränsen är inte dokumenterad → 64 är väl bevisat.
+OKF_EMBED_BATCH_MAX = 64
+
 
 class AIOkfConcept(models.Model):
     _name = 'ai.okf.concept'
@@ -3589,6 +3595,17 @@ class AIOkfConcept(models.Model):
         manuell åtgärd — och utan `embedding_state` går det inte att skilja
         "aldrig försökt" från "försökt och misslyckats".
 
+        TRE EGENSKAPER SOM GÖR ATT KÖN RÖR SIG (okf-embedding-backfill-batch):
+
+        - **Superseded-rader plockas inte upp.** De kan aldrig bli aktuella
+          igen; förut åt de hela fönstret (850 rader med id lägre än alla
+          aktuella → samma 20 rader varje körning).
+        - **Ett batch-anrop per chunk** i stället för ett anrop per koncept
+          (20 anrop × 1,75 s = 35 s → ett anrop). En avvisad chunk faller
+          tillbaka på ett eget anrop per koncept.
+        - **En 429 avbryter körningen.** Rate limit är en egenskap hos kvoten,
+          inte hos raden; resten lämnas till nästa tick.
+
         Avsiktligt utan tung logik: tunga saker händer i `_produce_embedding`
         som REDAN körs via `_okf_upsert` på nya koncept. Denna cron räddar
         bara eftersläntrare.
@@ -3596,6 +3613,7 @@ class AIOkfConcept(models.Model):
         pending = self.search([
             ('embedding_state', 'in', ('pending', 'failed')),
             ('archived', '=', False),
+            ('status', '!=', 'superseded'),
         ], limit=batch_size, order='id asc')
 
         if not pending:
@@ -3618,58 +3636,94 @@ class AIOkfConcept(models.Model):
         # Providerns fält (`embedding_model`) är den enda sanningen;
         # `_effective_embedding_model()` läser det med fallback.
         model = provider._effective_embedding_model()
-        filled = 0
+
+        # Tom text kostar inget anrop: markera 'skipped' innan batchen byggs.
+        todo = []
         for concept in pending:
             text = ' '.join(filter(None, [concept.title, concept.summary])).strip()
             if not text:
-                # 'skipped' får skrivas — det är ett livscykelfält. Ingen ny
-                # version: det finns inget innehåll att versionera, och en
-                # tom kopia vore bara skräp i versionskedjan.
                 concept.write({'embedding_state': 'skipped'})
                 continue
+            todo.append((concept, text))
 
-            vector = provider._get_embedding(
-                model=model, input=text, input_type='search_document')
-            if not vector:
-                # Lämna som pending — nästa körning försöker igen.
-                # Vi kan inte märka om raden utan att skapa en ny version,
-                # så vi rör den inte alls: 'pending' är redan sanningen.
-                continue
+        if not todo:
+            return 0
 
-            if not provider._validate_embedding(vector, model=model,
-                                                dim=EMBEDDING_DIM):
-                # Fel dimension: markera 'failed' så den kräver tillsyn.
-                concept.write({'embedding_state': 'failed'})
-                continue
+        filled = 0
+        for start in range(0, len(todo), OKF_EMBED_BATCH_MAX):
+            chunk = todo[start:start + OKF_EMBED_BATCH_MAX]
+            texts = [text for _c, text in chunk]
+            try:
+                vectors = provider._get_embedding_batch(
+                    model=model, inputs=texts,
+                    input_type='search_document')
+            except Exception as e:  # noqa: BLE001 — faller tillbaka per koncept
+                _logger.warning(
+                    'OKF backfill: batch-embedding misslyckades (%s texter) — '
+                    'faller tillbaka pa per-koncept: %s', len(chunk), e)
+                vectors = [None] * len(chunk)
 
-            # VIKTIGT: koncept-rader är ADD-only (beslut 10). Vektorn kan
-            # alltså inte skrivas in i den befintliga raden — efterfyllnaden
-            # skapar en NY VERSION via _okf_upsert. Den gamla raden blir
-            # 'superseded' och den nya bär vektorn. Immutabiliteten är
-            # bevarad: historiken finns kvar, inget skrivs över.
-            owner = self._okf_owner_for_concept(concept)
-            # `source_text` skickas INTE med flit. Efterfyllnaden lägger
-            # till en vektor — det är en genuin ändring av raden, även om
-            # sammanfattningen är identisk. Skickas källtexten med hade
-            # `_version_is_unchanged` (D5) sett oförändrat innehåll och
-            # returnerat den gamla raden UTAN vektor — och efterfyllnaden
-            # hade varit verkningslös.
-            #
-            # Utan `source_text` jämförs `summary` som förut, och eftersom
-            # den är identisk... se nästa stycke.
-            self._okf_upsert(
-                artifact_type=concept.artifact_type_id or 'learning',
-                concept_key=concept.concept_key,
-                summary=concept.summary,
-                title=concept.title,
-                source_ref=concept.source_ref,
-                entities=concept.entities,
-                generated_by='backfill',
-                embedding=vector,
-                force_new_version=True,
-                **owner
-            )
-            filled += 1
+            if not vectors or len(vectors) != len(chunk):
+                _logger.warning(
+                    'OKF backfill: batch gav %s vektorer for %s texter — '
+                    'faller tillbaka pa per-koncept',
+                    len(vectors) if vectors else 0, len(chunk))
+                vectors = [None] * len(chunk)
+
+            # En 429 är hela kvotens svar, inte radens. Avbryt körningen —
+            # resten lämnas till nästa tick.
+            if provider._embedding_rate_limited():
+                _logger.warning(
+                    'OKF backfill: provider rate limited (429) — stopping '
+                    'this run, %s of %s concepts vectorised',
+                    filled, len(todo))
+                break
+
+            for (concept, text), vector in zip(chunk, vectors):
+                if not vector:
+                    # Batch-vägen gav inget for raden. Fall tillbaka pa ett
+                    # eget anrop — men bara om vi inte redan vet att kvoten
+                    # ar slut.
+                    vector = provider._get_embedding(
+                        model=model, input=text,
+                        input_type='search_document')
+                    if provider._embedding_rate_limited():
+                        _logger.warning(
+                            'OKF backfill: provider rate limited (429) — '
+                            'stopping this run, %s of %s concepts vectorised',
+                            filled, len(todo))
+                        return filled
+
+                if not vector:
+                    # Lämna som pending — nästa körning försöker igen.
+                    continue
+
+                if not provider._validate_embedding(vector, model=model,
+                                                    dim=EMBEDDING_DIM):
+                    # Fel dimension: markera 'failed' så den kräver tillsyn.
+                    concept.write({'embedding_state': 'failed'})
+                    continue
+
+                # Koncept-raden är en spegel (en rad per nyckel sedan
+                # 2026-10-26): vektorn skrivs in på raden via _okf_upsert.
+                #
+                # `source_text` skickas INTE med flit. Efterfyllnaden lägger
+                # till en vektor — det är en genuin ändring av raden, även om
+                # sammanfattningen är identisk.
+                owner = self._okf_owner_for_concept(concept)
+                self._okf_upsert(
+                    artifact_type=concept.artifact_type_id or 'learning',
+                    concept_key=concept.concept_key,
+                    summary=concept.summary,
+                    title=concept.title,
+                    source_ref=concept.source_ref,
+                    entities=concept.entities,
+                    generated_by='backfill',
+                    embedding=vector,
+                    force_new_version=True,
+                    **owner
+                )
+                filled += 1
 
         _logger.info('OKF efterfyllnad: %s av %s koncept fick vektor',
                      filled, len(pending))

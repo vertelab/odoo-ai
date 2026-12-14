@@ -43,6 +43,13 @@ PROVIDER_TYPES = [
 # Båda är flyktiga hälsosignaler, inte affärsdata — de ska inte i databasen.
 _CATALOG_CACHE = {}
 _BREAKER_TABLE = {}
+# Senaste HTTP-status per provider-id för embedding-anropet. Flyktig som
+# breaker-tabellen ovan: detta är en hälsosignal, inte affärsdata.
+# Behövs för att kunna skilja "providern svarar inte just nu" (429) från
+# "raden kunde inte vektoriseras" — `_get_embedding_batch` sväljer felet
+# och returnerar [None] * n, så statuskoden kommer annars aldrig tillbaka
+# till anroparen.
+_EMBED_STATUS_TABLE = {}
 
 
 class _PermanentEmbeddingError(requests.exceptions.ConnectionError):
@@ -1312,6 +1319,7 @@ class AIProvider(models.Model):
                     headers=headers,
                     timeout=per_try,
                 )
+                _EMBED_STATUS_TABLE[self.id] = resp.status_code
                 if resp.status_code != 200:
                     err = ValueError('HTTP %s: %s' % (
                         resp.status_code, resp.text[:200]))
@@ -1324,6 +1332,7 @@ class AIProvider(models.Model):
                         # `except Exception` och retryats.
                         raise _PermanentEmbeddingError(str(err)) from err
                     raise err
+                return resp.json()
             except (requests.ConnectionError,
                     requests.exceptions.InvalidURL) as e:
                 # Ingen anslutning, ingen retry: nästa försök möter samma
@@ -1337,6 +1346,21 @@ class AIProvider(models.Model):
                     time.sleep(self._embedding_retry_delay(attempt))
 
         raise last_error
+
+    def _embedding_rate_limited(self):
+        """Svarade embedding-providern 429 senast? (kortlivad signal)
+
+        `_get_embedding_batch` fångar alla fel och returnerar [None] * n —
+        anroparen ser inte om kvoten tog slut eller om raden var trasig.
+        Denna metod läser den senaste HTTP-statusen som `_embedding_post`
+        registrerade. En 200 rensar flaggan automatiskt (statusen sätts om
+        vid varje anrop).
+
+        Används av efterfyllnaden: en 429 är en egenskap hos kvoten, inte
+        hos raden — körningen ska avbrytas, inte upprepas per rad.
+        """
+        self.ensure_one()
+        return _EMBED_STATUS_TABLE.get(self.id) == 429
 
     def _embedding_timeout(self):
         """Timeout per försök. Kortare än providerns generella timeout.
