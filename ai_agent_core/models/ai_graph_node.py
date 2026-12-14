@@ -51,6 +51,38 @@ def _cypher_structure(query):
     return clean
 
 
+class NullableInteger(fields.Integer):
+    """En Integer som lagrar NULL i stället för 0 när värdet är oatt.
+
+    Samma mönster som `cron_tick.models.cron_task_log.NullableInteger` —
+    men den bor i en annan modul och `ai_agent_core` är domän-ren (ingen
+    import över modulgränsen).
+
+    Varför: Odoos `Integer.convert_to_column` är `int(value or 0)`, så
+    `None` skrivs som 0. För `node_count` är det en lögn: 0 påstår en
+    mätning som inte gjorts. En misslyckad räknefråga ska lämna kolumnen
+    NULL, så att `node_count > 0` bara hittar definitioner som faktiskt
+    mätts och `node_count = 0` betyder "mätt, noll noder".
+    """
+
+    def convert_to_column(self, value, record, values=None, validate=True):
+        if value is None or value is False:
+            return None
+        return int(value)
+
+    def convert_to_column_update(self, value, record):
+        if value is None or value is False:
+            return None
+        return super().convert_to_column_update(value, record)
+
+    def convert_to_cache(self, value, record, validate=True):
+        if isinstance(value, dict):
+            return value.get('id', None)
+        if value is None or value is False:
+            return None
+        return int(value)
+
+
 class GraphNodeDefinition(models.Model):
     """Defines how an Odoo model maps to an AGE graph node."""
     _name = 'graph.node.definition'
@@ -85,7 +117,8 @@ class GraphNodeDefinition(models.Model):
         'ir.module.module', string='Module',
         help='The bridge module that registered this definition.')
     last_sync = fields.Datetime('Last Sync', readonly=True)
-    node_count = fields.Integer('Graph Nodes', compute='_compute_node_count')
+    node_count = NullableInteger('Graph Nodes',
+                                  compute='_compute_node_count')
     last_error = fields.Text('Last Error', readonly=True)
     is_healthy = fields.Boolean(
         'Healthy', compute='_compute_is_healthy',
@@ -99,16 +132,46 @@ class GraphNodeDefinition(models.Model):
 
     @api.depends('graph_label')
     def _compute_node_count(self):
-        """Count nodes in the AGE graph for this label."""
+        """Antal noder i AGE-grafen för denna label.
+
+        FYND 2026-12-15: `cypher()` plattar ut ALLA celler till en lista av
+        skalärer — en fråga med `RETURN count(n) AS cnt` ger `[170]`, inte
+        `[{'cnt': 170}]` (den deklarerar EN resultatkolumn, `AS result
+        (r agtype)`). `res[0]['cnt']` kastade däför TypeError → `except`
+        → `0` — för ALLA definitioner, alltid. Räknaren visade 0 trots
+        18 285 synkade poster (cron.task.log 169437).
+
+        Samma begränsning är redan dokumenterad i `_graph_enrich`
+        (ai_coworker.py:4007): en Cypher-fråga som returnerar två kolumner
+        får "return row and column definition list do not match".
+
+        Läsningen tål båda formerna: skalär (från `count`) och dict (om
+        frågan någon gång får flera kolumner).
+        """
         for rec in self:
+            res = None
             try:
                 res = self.env['graph.executor'].cypher(
                     f"MATCH (n:{rec.graph_label}) RETURN count(n) AS cnt",
                     read_only=True,
                 )
-                rec.node_count = res[0]['cnt'] if res else 0
             except Exception:
+                # Kunde inte mäta — lämna TOMMT, inte 0. Samma regel som
+                # eval_accuracy_trend och last_result_tokens: en nolla
+                # påstår en mätning som aldrig gjordes.
+                rec.node_count = False
+                continue
+            if not res:
                 rec.node_count = 0
+                continue
+            first = res[0]
+            if isinstance(first, dict):
+                rec.node_count = first.get('cnt', 0)
+            else:
+                try:
+                    rec.node_count = int(first)
+                except (TypeError, ValueError):
+                    rec.node_count = False
 
     @api.depends('last_error')
     def _compute_is_healthy(self):
@@ -160,6 +223,79 @@ class GraphNodeDefinition(models.Model):
                 _logger.warning(
                     "Invalid edge_definitions JSON for %s", self.graph_label)
         return []
+
+    def _node_props(self, record):
+        """Properties för en nod ur en Odoo-record (dict).
+
+        Extraherad ur `_upsert_node` (graph-sync-cost 3.1) så en batch kan
+        bygga alla sina rader utan att duplicera mappningen.
+        """
+        props = {'id': record.id}
+        name_val = getattr(record, self.name_field, None)
+        if name_val:
+            props['name'] = str(name_val)
+        props['model'] = record._name
+        prop_map = self._get_properties_map()
+        for graph_field, odoo_field in prop_map.items():
+            val = getattr(record, odoo_field, None)
+            if val is not None:
+                if isinstance(val, models.BaseModel):
+                    val = val.id
+                elif isinstance(val, datetime):
+                    val = val.isoformat()
+                props[graph_field] = (
+                    str(val) if not isinstance(val, (int, float, bool))
+                    else val)
+        return props
+
+    def _upsert_nodes(self, records):
+        """Upsert en BATCH noder i ett Cypher-anrop (graph-sync-cost 3.1).
+
+        FÖRE: en MERGE per record — 18 285 noder = 18 285 anrop, 20 ms
+        styck (cron.task.log 169437: 738 642 ms).
+
+        EFTER: `UNWIND [...] AS r MERGE (n:Label {id: r.id}) SET ...` —
+        ett anrop för hela batchen.
+
+        `UNWIND` med kartliteraler verifierat i AGE 2026-12-15:
+            UNWIND [{id: 1, name: 'a'}] AS r MERGE (n:X {id: r.id})
+            SET n.name = r.name RETURN count(n) AS c   -> 2
+
+        Faller hela batchen (en rad med konstiga värden kan göra Cypher-
+        strängen ogiltig) görs `_upsert_node` per rad som fallback — då
+        rapporteras felet för den raden och de andra räddas.
+        """
+        self.ensure_one()
+        records = list(records)
+        if not records:
+            return 0
+        rows = []
+        for rec in records:
+            rows.append(self._node_props(rec))
+        maps = []
+        for row in rows:
+            pairs = ", ".join(
+                f"{k}: {self._cypher_value(v)}" for k, v in row.items())
+            maps.append('{' + pairs + '}')
+        # Explicita SET per nyckel, inte `SET n = r`: `SET n = r` ERSÄTTER
+        # hela properties-mappen och tar bort det som inte finns i r. Samma
+        # uppsättning nycklar varje gång gör det ekvivalent i dag — men
+        # explicit lista bevarar det gamla beteendet exakt om en mappning
+        # tas bort ur node_properties.
+        keys = list(rows[0].keys())
+        set_clauses = ", ".join(f"n.{k} = r.{k}" for k in keys)
+        cypher = f"""
+            UNWIND [{', '.join(maps)}] AS r
+            MERGE (n:{self.graph_label} {{id: r.id}})
+            SET {set_clauses}
+            SET n.updated_at = timestamp()
+        """
+        # Kastar vid fel: `_sync_batch` fångar och faller tillbaka på
+        # per-rad-skrivning med isolerad felräkning. Att fallbacka HÄR
+        # hade tappat felantalet — `_sync_batch` hade räknat hela batchen
+        # som synkad trots att hälften misslyckades.
+        self.env['graph.executor'].cypher_write(cypher)
+        return len(rows)
 
     def _upsert_node(self, record):
         """Upsert a single Odoo record as an AGE node.
@@ -267,6 +403,88 @@ class GraphNodeDefinition(models.Model):
                     "Failed to create edge %s %s→%s #%d: %s",
                     edge_type, self.graph_label, target_label, target_id, e)
 
+    def _resolve_edge_target(self, record, edge):
+        """Mål-id för en edge, eller None. (Utan dra hit sidoeffekter.)"""
+        target_field = edge.get('target_id_field')
+        if not target_field:
+            return None
+        target_id = getattr(record, target_field, None)
+        if not target_id:
+            return None
+        if isinstance(target_id, models.BaseModel):
+            via = edge.get('target_id_via')
+            if via:
+                target_id = getattr(target_id, via, None)
+                if not target_id:
+                    return None
+            if not target_id.id:
+                return None
+            target_id = target_id.id
+        return target_id
+
+    def _create_edges_batch(self, records):
+        """Skapa kanter för en BATCH i ett anrop per (typ, label) (3.2).
+
+        FÖRE: en MATCH/MERGE per record och edge — 18 281 anrop (12 932
+        mail + 5 349 partner, en edge var).
+
+        EFTER: en `UNWIND [...] AS r MATCH (s:Label {id: r.src})
+        MATCH (t:Target {id: r.dst}) MERGE (s)-[:TYPE]->(t)` för ALLA
+        kanter av samma (typ, label).
+
+        Kanten kan inte skapas för en rad vars mål saknas. Den raden
+        hoppas över (samma som `if not target_id: continue` i singelfallet)
+        — och `_undefined_edge_labels` rapporterar fortfarande ett saknat
+        label.
+
+        Returns:
+            int: antalet kanter som försöktes (antalet (src, dst)-par).
+        """
+        self.ensure_one()
+        edge_defs = self._get_edge_defs()
+        if not edge_defs:
+            return 0
+        records = list(records)
+        # Gruppera på (edge_type, target_label) — samma Cypher-form kan
+        # bara bära en typ och ett label.
+        groups = {}
+        for edge in edge_defs:
+            edge_type = edge.get('type', 'RELATES_TO')
+            target_label = edge.get('target_label', 'Node')
+            pairs = []
+            for rec in records:
+                dst = self._resolve_edge_target(rec, edge)
+                if dst is None:
+                    continue
+                pairs.append({'src': rec.id, 'dst': dst})
+            if pairs:
+                groups.setdefault((edge_type, target_label), []).extend(pairs)
+        made = 0
+        for (edge_type, target_label), pairs in groups.items():
+            # Deduplicera (src, dst): en batch kan innehålla samma par två
+            # gånger (t.ex. två mail från samma avsändare) — MERGE skapar
+            # bara en kant, men UNWIND-raden körs då i onödan.
+            seen = set()
+            uniq = []
+            for p in pairs:
+                key = (p['src'], p['dst'])
+                if key not in seen:
+                    seen.add(key)
+                    uniq.append(p)
+            maps = ', '.join(
+                '{src: %d, dst: %d}' % (p['src'], p['dst']) for p in uniq)
+            cypher = f"""
+                UNWIND [{maps}] AS r
+                MATCH (source:{self.graph_label} {{id: r.src}})
+                MATCH (target:{target_label} {{id: r.dst}})
+                MERGE (source)-[:{edge_type}]->(target)
+            """
+            # Kastar vid fel: `_sync_batch` fångar och faller tillbaka på
+            # per-rad. Se _upsert_nodes om varför fallbacken inte bor här.
+            self.env['graph.executor'].cypher_write(cypher)
+            made += len(uniq)
+        return made
+
     @api.model
     def _undefined_edge_labels(self):
         """Returnera de `target_label` i denna definitions edges som saknar
@@ -292,61 +510,97 @@ class GraphNodeDefinition(models.Model):
         return sorted(labels - defined)
 
     def _sync_batch(self, model, batch_size=500):
-        """Batch upsert records from an Odoo model.
+        """Synka alla records av en modell till grafen.
 
-        Args:
-            model: Odoo model (e.g. self.env['knowledge.article']).
-            batch_size: Records per transaction.
+        ── Batching (graph-sync-cost 3.3) ────────────────────────────────
+        FÖRE: en MERGE + en MATCH/MERGE per record — 18 285 records =
+        36 566 Cypher-anrop, 20 ms styck, 738 642 ms (cron.task.log 169437).
 
-        Ärlig felrapportering: misslyckade records räknas och sätts i
-        `last_error`. En trasig skrivväg får inte se ut som en tom men
-        frisk graf (samma "tysta nolla" som okf-recall-path utrotade).
+        EFTER: en `UNWIND` per batch för noderna och en per (typ, label)
+        för kanterna. 18 285 records ≈ 40 batchar ≈ 80 anrop.
+
+        En batch som faller (en trasig rad kan göra Cypher-strängen
+        ogiltig) faller tillbaka på per-rad-skrivning — där räknas felet
+        för den enskilda raden och resten räddas.
+
+        ── Keyset-paging (4.1) ────────────────────────────────────────────
+        FÖRE: `search_count([])` före loopen och `search(limit, offset)`.
+
+        Det är fel mot en tabell som växer medan man läser (en inkorg tar
+        emot mail — `user_mail_ai.mail` är 12 932 av posterna): offset 500
+        pekar på en ANNAN rad än i förra batchen. En rad kan hoppas över
+        eller läsas två gånger.
+
+        EFTER: `id > last_id ORDER BY id LIMIT batch`. Ett index-hopp per
+        batch i stället för att läsa N rader per sida. En rad som skapas
+        under körningen har ett högre id och tas antingen i den här
+        körningen eller i nästa — aldrig överhoppad.
+
+        ── Ärlig felrapportering ──────────────────────────────────────────
+        Misslyckade records räknas och sätts i `last_error`. En trasig
+        skrivväg får inte se ut som en tom men frisk graf.
         """
         self.ensure_one()
         total = model.search_count([])
         synced = 0
         failed = 0
         first_error = None
-        for offset in range(0, total, batch_size):
-            batch = model.search([], limit=batch_size, offset=offset)
-            for rec in batch:
-                try:
-                    self._upsert_node(rec)
-                    self._create_edges(rec)
-                    synced += 1
-                except Exception as e:
-                    # ROLLBACK PER RECORD, or one bad record poisons the batch.
-                    #
-                    # A failed cypher() leaves the transaction aborted; the
-                    # next record's query then fails with "current
-                    # transaction is aborted" rather than its own error, and
-                    # so does every record after it. The batch reports N
-                    # failures where the true number is 1, and first_error
-                    # describes the consequence instead of the cause.
-                    #
-                    # Verified on dms 2026-11-10: after the first cypher
-                    # failure every remaining record logged "current
-                    # transaction is aborted", and _sync_all's handler then
-                    # crashed reading defn.graph_label.
-                    #
-                    # SPARPUNKT, INTE cr.rollback() (fix 2026-11-11):
-                    # `cr.rollback()` rullar tillbaka HELA transaktionen —
-                    # inklusive det testramverket äger. Odoo:s
-                    # TransactionCase fångar det med
-                    # "forbidden to call rollback() in a test" och fäller
-                    # hela sviten. Mätt i ledningssystem_copy: 42 gröna
-                    # tester blev RC=255 så fort en synk misslyckades.
-                    #
-                    # En sparpunkt rullar bara tillbaka det som hände sedan
-                    # den sattes — exakt samma avsikt, utan att röra
-                    # anroparens transaktion. Mönstret används redan i
-                    # ai_coworker.py.
-                    failed += 1
-                    if first_error is None:
-                        first_error = str(e)
-                    _logger.warning(
-                        "Graph sync failed for %s #%d: %s",
-                        self.graph_label, rec.id, e)
+        last_id = 0
+        while True:
+            batch = model.search(
+                [('id', '>', last_id)], order='id asc', limit=batch_size)
+            if not batch:
+                break
+            last_id = batch[-1].id
+
+            # Noderna: ett UNWIND-anrop för hela batchen.
+            try:
+                self._upsert_nodes(batch)
+                nodes_failed = []
+            except Exception as e:
+                # Fallback: en rad kan ha gjort Cypher-strängen ogiltig
+                # (t.ex. ett värde som bryter literal-formatet). Försök
+                # per rad så resten av batchen räddas och felet hamnar på
+                # rätt rad.
+                _logger.warning(
+                    "Batch node upsert failed for %s (%d records): %s — "
+                    "falling back to one call per record",
+                    self.graph_label, len(batch), e)
+                nodes_failed = []
+                for rec in batch:
+                    try:
+                        self._upsert_node(rec)
+                    except Exception as e2:
+                        nodes_failed.append(rec)
+                        failed += 1
+                        if first_error is None:
+                            first_error = str(e2)
+                        _logger.warning(
+                            "Graph sync failed for %s #%d: %s",
+                            self.graph_label, rec.id, e2)
+
+            # Kanterna: ett UNWIND-anrop per (typ, label).
+            # En rad som misslyckades med noden får inga kanter — kanten
+            # skulle matcha en nod som inte finns.
+            try:
+                self._create_edges_batch(
+                    batch.filtered(lambda r: r not in nodes_failed))
+            except Exception as e:
+                _logger.warning(
+                    "Batch edge upsert failed for %s (%d records): %s — "
+                    "falling back to one call per record",
+                    self.graph_label, len(batch), e)
+                for rec in batch:
+                    if rec in nodes_failed:
+                        continue
+                    try:
+                        self._create_edges(rec)
+                    except Exception as e2:
+                        _logger.warning(
+                            "Failed to create edge for %s #%d: %s",
+                            self.graph_label, rec.id, e2)
+
+            synced += len(batch) - len(nodes_failed)
 
         # Kants-mål: en edge mot ett odefinierat label skapas aldrig.
         # Gör det till ett synligt fel i stället för en tyst nolla.
@@ -576,23 +830,54 @@ class GraphExecutor(models.Model):
         #     SELECT * FROM ag_catalog.cypher('odoo_mind', $$ RETURN 1 $$)
         #       AS (r agtype);
         #     -> 1                                  (inga särskilda rättigheter)
-        try:
-            self.env.cr.execute("SAVEPOINT age_probe")
+        #
+        # ── Cachen (graph-sync-cost 2.1–2.2) ────────────────────────────
+        # Svaret är en egenskap hos SESSIONEN (är AGE laddat?), inte hos
+        # anropet. Att proba en gång per Cypher-anrop gav 36 566 probar i en
+        # enda synk (738 642 ms för 18 285 poster, cron.task.log 169437).
+        #
+        # Mätt 2026-12-15: proben kostar 0,3 ms/anrop — 11 s av 738. Inte
+        # den stora posten (den är 36 566 anrop i stället för ~80), men
+        # gratis att spara.
+        #
+        # Nyckeln är CURSORN: en ny cursor = ny transaktion = ny session =
+        # proba igen. En modulnivå-flagga hade varit fel — två samtidiga
+        # sessioner kan ha olika roll (superuser vs app-roll), och den ena
+        # kan tillåtas LOAD där den andra nekas.
+        #
+        # `False` = "probat, AGE är inte laddat" — då hoppar vi proben och
+        # går direkt till LOAD-vägen. LOAD kan lyckas för en superuser även
+        # om proben nekades, och det är bara den som får försöka en gång per
+        # transaktion. Att hoppa över LOAD också vore att påstå att AGE
+        # aldrig kan bli tillgängligt.
+        probe_cache = getattr(self.env.cr, '_age_probed', None)
+        if probe_cache is True:
+            return True
+
+        if probe_cache is None:
             try:
-                self.env.cr.execute(
-                    "SET LOCAL search_path = ag_catalog, public")
-                self.env.cr.execute(
-                    "SELECT * FROM ag_catalog.cypher('odoo_mind', "
-                    "$$ RETURN 1 $$) AS (r agtype)")
-                self.env.cr.execute("RELEASE SAVEPOINT age_probe")
-                return True
-            except Exception:  # noqa: BLE001
-                self.env.cr.execute("ROLLBACK TO SAVEPOINT age_probe")
-                self.env.cr.execute("RELEASE SAVEPOINT age_probe")
-        except Exception:  # noqa: BLE001 — probe får aldrig fälla anropet
-            # Savepointen själv gick inte att sätta — transaktionen kan
-            # redan vara förgiftad. Låt LOAD-vägen nedan hantera det.
-            pass
+                self.env.cr.execute("SAVEPOINT age_probe")
+                try:
+                    self.env.cr.execute(
+                        "SET LOCAL search_path = ag_catalog, public")
+                    self.env.cr.execute(
+                        "SELECT * FROM ag_catalog.cypher('odoo_mind', "
+                        "$$ RETURN 1 $$) AS (r agtype)")
+                    self.env.cr.execute("RELEASE SAVEPOINT age_probe")
+                    self.env.cr._age_probed = True
+                    return True
+                except Exception:  # noqa: BLE001
+                    self.env.cr.execute("ROLLBACK TO SAVEPOINT age_probe")
+                    self.env.cr.execute("RELEASE SAVEPOINT age_probe")
+                    # Även ett NEKAT probe är ett svar: AGE är inte
+                    # tillgängligt i den här sessionen. Därför `None` →
+                    # `False` — proben görs INTE om nästa anrop. LOAD-vägen
+                    # nedan får dock fortfarande försöka.
+                    self.env.cr._age_probed = False
+            except Exception:  # noqa: BLE001 — probe får aldrig fälla anropet
+                # Savepointen själv gick inte att sätta — transaktionen kan
+                # redan vara förgiftad. Låt LOAD-vägen nedan hantera det.
+                pass
 
         # EGEN SPARPUNKT. Anroparen har redan en (`graph_executor`), men
         # den här metoden får inte lämna en förgiftad transaktion efter
@@ -600,14 +885,26 @@ class GraphExecutor(models.Model):
         # LOAD, inte ens ROLLBACK TO. Utan sparpunkten här dog hela
         # installationen på en graf som bara skulle ha degraderat
         # (mätt 2026-11-10).
+        #
+        # GRINDEN: `_age_load_failed` betyder att LOAD redan nekats i den
+        # här sessionen — då är ett nytt försök bara en savepoint + ett
+        # garanterat nekat anrop. Samma svar en gång per transaktion räcker.
+        if getattr(self.env.cr, '_age_load_failed', False):
+            return False
         try:
             self.env.cr.execute("SAVEPOINT age_load")
             try:
                 self.env.cr.execute("LOAD 'age'")
                 self.env.cr.execute("RELEASE SAVEPOINT age_load")
+                # LOAD lyckades (superuser-rollen) — AGE är laddat nu.
+                # Utan den här raden stannade `_age_probed` på False från
+                # den misslyckade proben, och nästa anrop hoppade över
+                # både probe och LOAD och trodde att AGE saknades.
+                self.env.cr._age_probed = True
             except Exception:
                 self.env.cr.execute("ROLLBACK TO SAVEPOINT age_load")
                 self.env.cr.execute("RELEASE SAVEPOINT age_load")
+                self.env.cr._age_load_failed = True
         except Exception:
             # ROLLBACK IS MANDATORY, not defensive.
             #

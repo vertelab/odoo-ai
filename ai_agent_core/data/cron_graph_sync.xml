@@ -18,7 +18,7 @@
                  en gång i timmen är gott nog. -->
             <field name="cadence">hour</field>
             <field name="sequence">20</field>
-            <field name="timeout_seconds">600</field>
+            <field name="timeout_seconds">900</field>
             <field name="active" eval="True"/>
         </record>
     </data>

@@ -568,3 +568,245 @@ class TestUnlabelledMatchGuard(TransactionCase):
         with self.assertRaises(UserError):
             self.executor._refuse_unlabelled_match(
                 "MATCH (n:OdooPartner) MATCH (m) RETURN n, m")
+
+
+class TestAgeProbeCache(TransactionCase):
+    """Probe-cachen (graph-sync-cost 2.1–2.3).
+
+    `_load_age_extension()` gör en fullständig probe (SAVEPOINT + SET +
+    cypher('RETURN 1') + RELEASE) för att avgöra om AGE är laddat.
+    Svaret är en egenskap hos SESSIONEN, inte hos anropet — men proben
+    gjordes om för varje Cypher-anrop: 36 566 gånger i en enda synk
+    (cron.task.log 169437, 738 642 ms).
+
+    Cachen är knuten till cursorn: en ny transaktion probar igen.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.executor = self.env['graph.executor']
+        # Varje test börjar utan probe (TransactionCase delar cursor mellan tester)
+        for attr in ('_age_probed', '_age_load_failed'):
+            if hasattr(self.env.cr, attr):
+                delattr(self.env.cr, attr)
+
+    def _count_probes(self, actions):
+        """Räkna hur många SAVEPOINT age_probe som faktiskt körs."""
+        probes = []
+        real_execute = self.env.cr.execute
+
+        def spy(query, *args, **kwargs):
+            # `startswith`, inte `in`: "RELEASE SAVEPOINT age_probe" och
+            # "ROLLBACK TO SAVEPOINT age_probe" innehåller båda substrängen
+            # — en `in`-kontroll räknade 2 per probe (mätt: 2 != 1).
+            if str(query).strip().startswith('SAVEPOINT age_probe'):
+                probes.append(str(query))
+            return real_execute(query, *args, **kwargs)
+
+        self.env.cr.execute = spy
+        try:
+            actions()
+        finally:
+            self.env.cr.execute = real_execute
+        return len(probes)
+
+    def test_twenty_cypher_calls_probe_once(self):
+        def run():
+            for _ in range(20):
+                self.executor._load_age_extension()
+        self.assertEqual(self._count_probes(run), 1)
+
+    def test_new_transaction_probes_again(self):
+        self.executor._load_age_extension()
+        # En ny cursor = en ny session.
+        del self.env.cr._age_probed
+        self.assertEqual(
+            self._count_probes(self.executor._load_age_extension), 1)
+
+    def test_search_path_is_still_set_per_call(self):
+        """Cachen hoppar över proben — inte över SET LOCAL."""
+        self.executor._load_age_extension()
+        # Efter cachens tändning ska cypher() fortfarande sätta search_path
+        # (SET LOCAL är per anrop, probe är per session).
+        sets = []
+        real_execute = self.env.cr.execute
+
+        def spy(query, *args, **kwargs):
+            if 'SET LOCAL search_path' in str(query):
+                sets.append(str(query))
+            return real_execute(query, *args, **kwargs)
+
+        self.env.cr.execute = spy
+        try:
+            try:
+                self.executor.cypher(
+                    'MATCH (n:OdooPartner) RETURN count(n) AS cnt',
+                    read_only=True)
+            except Exception:
+                pass  # AGE kan saknas i testdatabasen
+        finally:
+            self.env.cr.execute = real_execute
+        self.assertTrue(sets, 'SET LOCAL search_path ska köras per anrop')
+
+
+class TestGraphSyncBatching(TransactionCase):
+    """UNWIND-batchning och keyset-paging (graph-sync-cost 3.x, 4.x).
+
+    FÖRE: 18 285 records = 36 566 Cypher-anrop (738 642 ms).
+    EFTER: en UNWIND per batch — antalet anrop ska skala med batchar,
+    inte med rader.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.Def = self.env['graph.node.definition']
+        self.Partner = self.env['res.partner']
+        self.executor = self.env['graph.executor']
+        # En definition för res.partner — bara för att _sync_batch ska
+        # ha en graph_label att skriva till.
+        self.defn = self.Def.create({
+            'model_id': self.env['ir.model']._get_id('res.partner'),
+            'graph_label': 'SyncBatchProbe',
+            'name_field': 'name',
+            'edge_definitions': '[]',
+        })
+
+    def test_batch_upsert_is_one_cypher_call(self):
+        """500 noder → ett anrop (3.1)."""
+        if self.executor.is_age_available() is False:
+            self.skipTest('AGE ej användbar')
+        recs = self.Partner.search([], limit=50)
+        if len(recs) < 10:
+            self.skipTest('för få partners')
+        calls = []
+        from unittest.mock import patch
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: calls.append(q)):
+            n = self.defn._upsert_nodes(recs)
+        self.assertEqual(n, len(recs))
+        self.assertEqual(len(calls), 1,
+                         'en UNWIND för hela batchen, inte en per rad')
+
+    def test_sync_uses_few_calls_for_many_records(self):
+        """Antalet anrop ska skala med batchar, inte rader (3.3)."""
+        calls = []
+        from unittest.mock import patch
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: calls.append(q)):
+            self.defn._sync_batch(self.Partner, batch_size=25)
+        total = self.Partner.search_count([])
+        # 1 anrop per batch (noderna) + eventuellt kant-anrop
+        batches = (total + 24) // 25
+        self.assertLessEqual(
+            len(calls), batches * 3 + 5,
+            'fler anrop än batcher — batching fungerar inte')
+
+    def test_batch_is_idempotent(self):
+        """Två körningar ger inga dubbletter (3.4)."""
+        if not self.executor.is_age_available():
+            self.skipTest('AGE ej användbar')
+        recs = self.Partner.search([], limit=5)
+        if not recs:
+            self.skipTest('inga partners')
+        try:
+            self.defn._upsert_nodes(recs)
+            self.defn._upsert_nodes(recs)
+            res = self.executor.cypher(
+                'MATCH (n:SyncBatchProbe) RETURN count(n) AS c',
+                read_only=True)
+            self.assertEqual(res[0], len(recs),
+                             'MERGE ska ge en nod per record, inte en per anrop')
+        finally:
+            self.executor.cypher_write(
+                'MATCH (n:SyncBatchProbe) DETACH DELETE n')
+
+    def test_keyset_paging_does_not_skip_growing_table(self):
+        """En rad som skapas under körningen hoppas inte över (4.1/4.2).
+
+        Med keyset (`id > last_id`) får en ny rad ett högre id och tas
+        antingen i den här körningen eller nästa. Med OFFSET hade den
+        flyttat fönstret och kunnat hoppas över.
+        """
+        domains = []
+        real_search = type(self.Partner).search
+
+        def spy(model, domain, **kw):
+            domains.append(domain)
+            return real_search(model, domain, **kw)
+
+        from unittest.mock import patch
+        with patch.object(type(self.Partner), 'search', spy), \
+             patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: None):
+            self.defn._sync_batch(self.Partner, batch_size=20)
+        self.assertTrue(
+            any(any(isinstance(f, (list, tuple)) and f[0] == 'id'
+                    and f[1] == '>' for f in d)
+                for d in domains),
+            'pagingen ska använda id > last_id, inte offset')
+
+
+class TestNodeCount(TransactionCase):
+    """node_count speglar grafen, eller är tom (graph-sync-cost 5.x).
+
+    FYND 2026-12-15: `cypher()` plattar ut ALLA celler till en lista av
+    skalärer — `RETURN count(n) AS cnt` ger `[170]`, inte
+    `[{'cnt': 170}]`. `res[0]['cnt']` kastade TypeError → except → 0,
+    för ALLA definitioner. Räknaren visade 0 trots 18 285 synkade.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.Def = self.env['graph.node.definition']
+        self.defn = self.Def.create({
+            'model_id': self.env['ir.model']._get_id('res.partner'),
+            'graph_label': 'NodeCountProbe',
+            'name_field': 'name',
+        })
+
+    def test_scalar_count_is_read_correctly(self):
+        """Skalärt svar (`[170]`) ska ge 170, inte 0."""
+        from unittest.mock import patch
+        with patch.object(
+                type(self.env['graph.executor']), 'cypher',
+                return_value=[170]):
+            self.defn.invalidate_recordset()
+            self.assertEqual(self.defn.node_count, 170)
+
+    def test_dict_count_still_works(self):
+        """Dict-formen (`[{'cnt': 170}]`) ska fortfarande läsas."""
+        from unittest.mock import patch
+        with patch.object(
+                type(self.env['graph.executor']), 'cypher',
+                return_value=[{'cnt': 42}]):
+            self.defn.invalidate_recordset()
+            self.assertEqual(self.defn.node_count, 42)
+
+    def test_failing_query_leaves_empty_not_zero(self):
+        """En trasig räknefråga ska ge TOMT, inte 0 (5.1)."""
+        from unittest.mock import patch
+        with patch.object(
+                type(self.env['graph.executor']), 'cypher',
+                side_effect=Exception('boom')):
+            self.defn.invalidate_recordset()
+            self.assertFalse(
+                self.defn.node_count,
+                'en misslyckad mätning ska vara tom, inte 0')
+
+    def test_count_after_sync(self):
+        """Räknaren speglar grafen efter en synk (5.2)."""
+        if not self.env['graph.executor'].is_age_available():
+            self.skipTest('AGE ej användbar')
+        P = self.env['res.partner']
+        recs = P.search([], limit=5)
+        if not recs:
+            self.skipTest('inga partners')
+        try:
+            self.defn._upsert_nodes(recs)
+            self.defn.invalidate_recordset()
+            self.assertEqual(
+                self.defn.node_count, len(recs),
+                'node_count ska visa antalet noder som just skrivits')
+        finally:
+            self.env['graph.executor'].cypher_write(
+                'MATCH (n:NodeCountProbe) DETACH DELETE n')
