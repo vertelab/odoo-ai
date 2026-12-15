@@ -3595,6 +3595,66 @@ class AIOkfConcept(models.Model):
         except (TypeError, ValueError):
             return OKF_EMBED_BATCH_MAX
 
+    def _okf_backfill_embed(self, provider, model, chunk):
+        """Embedda en chunk — dela i halvor om providern avvisar batchen.
+
+        FYND 2026-12-15 i drift: 64 texter gav HTTP 400 "Too many tokens
+        overall, split into more batches." (mistral-embed). Den gamla vägen
+        föll då tillbaka på ett anrop PER KONCEPT — 64 anrop i rad, och
+        18 hann igenom innan kvoten tog slut.
+
+        Dela i stället batchen på hälften (64 → 32 → 16 …) tills den går
+        igenom, eller vi är nere på en text — då är det ett riktigt radfel
+        och raden lämnas `pending`.
+
+        En 429 är hela kvotens svar: då avbryts körningen direkt i stället
+        för att halvera vidare.
+
+        Returns:
+            (vectors, rate_limited, ok_size): vectors i samma ordning som
+            chunk; `ok_size` är den storlek som faktiskt gick igenom (så
+            nästa chunk kan börja där i stället för att pröva 64 igen).
+        """
+        texts = [text for _c, text in chunk]
+        try:
+            vectors = provider._get_embedding_batch(
+                model=model, inputs=texts,
+                input_type='search_document')
+        except Exception as e:  # noqa: BLE001
+            _logger.warning(
+                'OKF backfill: batch-embedding misslyckades (%s texter): %s',
+                len(chunk), e)
+            vectors = None
+
+        if provider._embedding_rate_limited():
+            return [None] * len(chunk), True, len(chunk)
+
+        if vectors and len(vectors) == len(chunk):
+            return vectors, False, len(chunk)
+
+        if len(chunk) == 1:
+            # En enda text och batchen gick inte: försök enskilt en sista
+            # gång. Blir det inget är raden ett riktigt fel, inte en för
+            # stor batch.
+            vector = provider._get_embedding(
+                model=model, input=texts[0],
+                input_type='search_document')
+            if provider._embedding_rate_limited():
+                return [None], True, 1
+            return [vector], False, 1
+
+        mid = len(chunk) // 2
+        _logger.info(
+            'OKF backfill: batch avvisad för %s texter — delar i %s + %s',
+            len(chunk), mid, len(chunk) - mid)
+        left, limited, ok = self._okf_backfill_embed(
+            provider, model, chunk[:mid])
+        if limited:
+            return left + [None] * (len(chunk) - mid), True, ok
+        right, limited, _ok = self._okf_backfill_embed(
+            provider, model, chunk[mid:])
+        return left + right, limited, ok
+
     @api.model
     def _okf_cron_backfill_embeddings(self, batch_size=None):
         """Efterfyllnad av saknade vektorer (okf-recall-path fas 3.3).
@@ -3619,8 +3679,9 @@ class AIOkfConcept(models.Model):
           igen; förut åt de hela fönstret (850 rader med id lägre än alla
           aktuella → samma 20 rader varje körning).
         - **Ett batch-anrop per chunk** i stället för ett anrop per koncept
-          (20 anrop × 1,75 s = 35 s → ett anrop). En avvisad chunk faller
-          tillbaka på ett eget anrop per koncept.
+          (20 anrop × 1,75 s = 35 s → ett anrop). En avvisad chunk DELAS i
+          halvor (`_okf_backfill_embed`), och nästa chunk börjar på den
+          storlek som gick igenom.
         - **En 429 avbryter körningen.** Rate limit är en egenskap hos kvoten,
           inte hos raden; resten lämnas till nästa tick.
 
@@ -3679,50 +3740,26 @@ class AIOkfConcept(models.Model):
             return 0
 
         filled = 0
-        for start in range(0, len(todo), OKF_EMBED_BATCH_MAX):
-            chunk = todo[start:start + OKF_EMBED_BATCH_MAX]
-            texts = [text for _c, text in chunk]
-            try:
-                vectors = provider._get_embedding_batch(
-                    model=model, inputs=texts,
-                    input_type='search_document')
-            except Exception as e:  # noqa: BLE001 — faller tillbaka per koncept
-                _logger.warning(
-                    'OKF backfill: batch-embedding misslyckades (%s texter) — '
-                    'faller tillbaka pa per-koncept: %s', len(chunk), e)
-                vectors = [None] * len(chunk)
-
-            if not vectors or len(vectors) != len(chunk):
-                _logger.warning(
-                    'OKF backfill: batch gav %s vektorer for %s texter — '
-                    'faller tillbaka pa per-koncept',
-                    len(vectors) if vectors else 0, len(chunk))
-                vectors = [None] * len(chunk)
-
-            # En 429 är hela kvotens svar, inte radens. Avbryt körningen —
-            # resten lämnas till nästa tick.
-            if provider._embedding_rate_limited():
+        # Chunkstorleken börjar i taket och SJUNKER till den storlek som
+        # providern faktiskt tog (FYND 2026-12-15: mistral-embed avvisar
+        # 64 texter med "Too many tokens overall"). Att pröva 64 igen för
+        # varje chunk kostar ett HTTP 400-anrop varje gång.
+        chunk_size = OKF_EMBED_BATCH_MAX
+        start = 0
+        while start < len(todo):
+            chunk = todo[start:start + chunk_size]
+            vectors, rate_limited, ok_size = self._okf_backfill_embed(
+                provider, model, chunk)
+            chunk_size = max(1, ok_size)
+            start += len(chunk)
+            if rate_limited:
                 _logger.warning(
                     'OKF backfill: provider rate limited (429) — stopping '
                     'this run, %s of %s concepts vectorised',
                     filled, len(todo))
                 break
 
-            for (concept, text), vector in zip(chunk, vectors):
-                if not vector:
-                    # Batch-vägen gav inget for raden. Fall tillbaka pa ett
-                    # eget anrop — men bara om vi inte redan vet att kvoten
-                    # ar slut.
-                    vector = provider._get_embedding(
-                        model=model, input=text,
-                        input_type='search_document')
-                    if provider._embedding_rate_limited():
-                        _logger.warning(
-                            'OKF backfill: provider rate limited (429) — '
-                            'stopping this run, %s of %s concepts vectorised',
-                            filled, len(todo))
-                        return filled
-
+            for (concept, _text), vector in zip(chunk, vectors):
                 if not vector:
                     # Lämna som pending — nästa körning försöker igen.
                     continue

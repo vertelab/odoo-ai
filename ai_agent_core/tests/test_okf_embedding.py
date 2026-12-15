@@ -618,3 +618,59 @@ class TestEmbeddingBackfill(common.TransactionCase):
 
         self.assertGreaterEqual(filled, 64)
         self.assertEqual(sizes, [64], 'ett batch-anrop med standardfönstret')
+
+    # ── en avvisad batch delas i halvor i stället för per koncept ──
+
+    def test_backfill_halves_a_rejected_batch(self):
+        """64 texter avvisas → 32 → 16 → 8 … tills det går igenom.
+
+        FYND 2026-12-15 i drift: mistral-embed svarar HTTP 400 "Too many
+        tokens overall, split into more batches." på 64 texter. Den gamla
+        vägen föll tillbaka på ett anrop PER KONCEPT (64 anrop i rad) och
+        18 hann igenom innan 429. Nu delas batchen i halvor.
+        """
+        from contextlib import ExitStack
+        vec = [0.15] * 1024
+        for i in range(64):
+            self.Concept.create({
+                'artifact_type_id': self.atype.id,
+                'scope': 'company',
+                'concept_key': 'test.halve.%02d' % i,
+                'title': 'Halv',
+                'summary': 'Text %d' % i,
+                'owner_company_id': self.company.id,
+                'embedding_state': 'pending',
+            })
+        provider = self.env['ai.provider'].create({
+            'name': 'Test-halve-provider',
+            'provider_type': 'bifrost',
+            'can_embed': True,
+            'api_key': 'test-key',
+        })
+        sizes = []
+
+        def fake_batch(*a, **kw):
+            inputs = kw.get('inputs') or []
+            sizes.append(len(inputs))
+            if len(inputs) > 16:
+                # Samma svar som levande mistral-embed ger för stora batchar
+                return None
+            return [vec] * len(inputs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_provider',
+                return_value=provider))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding_batch',
+                side_effect=fake_batch))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding',
+                side_effect=AssertionError('ska inte falla till per koncept')))
+            filled = self.env['ai.okf.concept']._okf_cron_backfill_embeddings()
+
+        self.assertGreaterEqual(filled, 64)
+        self.assertIn(16, sizes, 'halvningen ska nå 16')
+        self.assertNotIn(1, sizes, 'aldrig per koncept när halvningen räcker')
+        # Efter första lyckade 16 ska nästa chunk börja på 16, inte 64.
+        self.assertEqual(sizes[-1], 16)
