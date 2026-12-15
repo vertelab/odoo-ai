@@ -846,6 +846,11 @@ class TestOkfCronCatchup(_OkfTestModel):
         self.assertFalse(
             task.active,
             'ikapp-körningen ska stänga av sig när kön är tom')
+        self.assertTrue(
+            (task.disabled_reason or '').strip(),
+            'en avstängd task måste ange varför (cron_tick 18.0.2.6.0, '
+            'T/51526) — annars kastar write() ValidationError och '
+            'avstängningen sker aldrig')
 
     def test_the_catchup_stays_active_while_the_queue_has_work(self):
         """Task 5.2: kön har arbete → tasken förblir aktiv."""

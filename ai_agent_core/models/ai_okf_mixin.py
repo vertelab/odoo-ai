@@ -1852,7 +1852,16 @@ class AIOkfMixin(models.AbstractModel):
                 ('technical_name', '=', 'ai_okf_catchup'),
             ], limit=1)
             if task and task.active:
-                task.write({'active': False})
+                # `disabled_reason` är obligatorisk när `active` är False
+                # (cron_tick 18.0.2.6.0, T/51526). Utan den kastar write()
+                # ValidationError och avstängningen sker aldrig.
+                task.write({
+                    'active': False,
+                    'disabled_reason': (
+                        'Deactivated itself: the OKF queue is empty '
+                        '(queue_depth 0). Activate it again to catch up a '
+                        'queue that has grown past the 25-record floor.'),
+                })
         except Exception:  # noqa: BLE001 — avstängning får inte fälla körningen
             _logger.exception(
                 'OKF catchup: could not deactivate the catchup task')

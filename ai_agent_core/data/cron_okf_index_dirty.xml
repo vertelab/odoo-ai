@@ -55,6 +55,11 @@
             <field name="sequence">7</field>
             <field name="timeout_seconds">300</field>
             <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste
+                 säga varför (constraint på active + disabled_reason).
+                 Utan det här fältet faller modulladdningen på
+                 ParseError: 'is switched off but has no reason given'. -->
+            <field name="disabled_reason">A tool, not a standing cron: activate it to catch up a queue that has grown past the 25-record floor. It deactivates itself when queue_depth is 0 (ai.okf.mixin._okf_cron_catchup).</field>
         </record>
         <record id="cron_task_cron_okf_backfill_embeddings" model="cron.task">
             <field name="name">OKF: Efterfyll saknade vektorer</field>
