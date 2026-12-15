@@ -554,3 +554,67 @@ class TestEmbeddingBackfill(common.TransactionCase):
 
         self.assertEqual(len(calls), 1,
                          'enbart det inledande batch-anropet')
+
+    # ── batchstorleken är konfigurerbar (cron anropar utan argument) ──
+
+    def test_backfill_default_batch_is_the_embed_cap(self):
+        """Utan argument ska efterfyllnaden ta samma tak som ett batch-anrop.
+
+        `cron.task._run` gör `method()` — utan argument — så defaulten är
+        den enda ratten. 20 per 30 min räckte inte för 13 000 väntande.
+        """
+        from odoo.addons.ai_agent_core.models.ai_okf_concept import (
+            OKF_EMBED_BATCH_MAX)
+        self.assertEqual(self.Concept._okf_backfill_batch_size(),
+                         OKF_EMBED_BATCH_MAX)
+
+    def test_backfill_batch_size_is_capped_and_configurable(self):
+        """Systemparametern kan sänka takten men inte höja över chunk-taket."""
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('ai_agent_core.okf_backfill_batch_size', '7')
+        self.assertEqual(self.Concept._okf_backfill_batch_size(), 7)
+        ICP.set_param('ai_agent_core.okf_backfill_batch_size', '10000')
+        self.assertEqual(self.Concept._okf_backfill_batch_size(), 64)
+        ICP.set_param('ai_agent_core.okf_backfill_batch_size', 'nonsense')
+        self.assertEqual(self.Concept._okf_backfill_batch_size(), 64)
+        ICP.set_param('ai_agent_core.okf_backfill_batch_size', '0')
+        self.assertEqual(self.Concept._okf_backfill_batch_size(), 1)
+
+    def test_backfill_without_argument_uses_the_default_window(self):
+        """Ett anrop utan argument plockar upp standardfönstret (64)."""
+        from contextlib import ExitStack
+        vec = [0.25] * 1024
+        for i in range(64):
+            self.Concept.create({
+                'artifact_type_id': self.atype.id,
+                'scope': 'company',
+                'concept_key': 'test.default_window.%02d' % i,
+                'title': 'Default',
+                'summary': 'Text %d' % i,
+                'owner_company_id': self.company.id,
+                'embedding_state': 'pending',
+            })
+        provider = self.env['ai.provider'].create({
+            'name': 'Test-default-window-provider',
+            'provider_type': 'bifrost',
+            'can_embed': True,
+            'api_key': 'test-key',
+        })
+        sizes = []
+
+        def fake_batch(*a, **kw):
+            inputs = kw.get('inputs') or []
+            sizes.append(len(inputs))
+            return [vec] * len(inputs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_embedding_provider',
+                return_value=provider))
+            stack.enter_context(patch.object(
+                type(self.env['ai.provider']), '_get_embedding_batch',
+                side_effect=fake_batch))
+            filled = self.env['ai.okf.concept']._okf_cron_backfill_embeddings()
+
+        self.assertGreaterEqual(filled, 64)
+        self.assertEqual(sizes, [64], 'ett batch-anrop med standardfönstret')

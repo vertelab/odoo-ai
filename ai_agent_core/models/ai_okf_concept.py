@@ -3578,7 +3578,25 @@ class AIOkfConcept(models.Model):
         return f"{separator}\n{header}\n{separator}\n{content}"
 
     @api.model
-    def _okf_cron_backfill_embeddings(self, batch_size=20):
+    def _okf_backfill_batch_size(self):
+        """Efterfyllnadens batchstorlek (konfigurerbar, 1..OKF_EMBED_BATCH_MAX).
+
+        `cron.task._run` anropar metoden utan argument, så utan denna
+        parameter vore storleken en hårdkodad konstant i koden. Risken är
+        verklig: 20 per 30 min = 960/dygn, medan 13 147 koncept stod
+        pending (mätt 2026-12-15). Parametern gör att driften kan sänka
+        takten igen utan att deploya.
+        """
+        raw = self.env['ir.config_parameter'].sudo().get_param(
+            'ai_agent_core.okf_backfill_batch_size',
+            str(OKF_EMBED_BATCH_MAX))
+        try:
+            return max(1, min(OKF_EMBED_BATCH_MAX, int(raw)))
+        except (TypeError, ValueError):
+            return OKF_EMBED_BATCH_MAX
+
+    @api.model
+    def _okf_cron_backfill_embeddings(self, batch_size=None):
         """Efterfyllnad av saknade vektorer (okf-recall-path fas 3.3).
 
         Flyttad hit från `ai.memory` (okf-mixin, 2026-09-22): den fyller
@@ -3609,7 +3627,18 @@ class AIOkfConcept(models.Model):
         Avsiktligt utan tung logik: tunga saker händer i `_produce_embedding`
         som REDAN körs via `_okf_upsert` på nya koncept. Denna cron räddar
         bara eftersläntrare.
+
+        BATCHSTORLEKEN (2026-12-15): cron.task anropar metoden UTAN argument
+        (`_run` gör `method()`), så en hårdkodad default är enda ratten —
+        och 20 per 30 min = 960/dygn räckte inte för 13 000 eftersläntrare.
+        Standard är nu OKF_EMBED_BATCH_MAX (64 — samma tak som
+        `_get_embedding_batch` tål, mätt i drift: 20 texter = 1,7 s), och
+        parametern `ai_agent_core.okf_backfill_batch_size` kan sänka den
+        utan deploy.
         """
+        if batch_size is None:
+            batch_size = self._okf_backfill_batch_size()
+
         pending = self.search([
             ('embedding_state', 'in', ('pending', 'failed')),
             ('archived', '=', False),
