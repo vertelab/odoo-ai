@@ -15,7 +15,15 @@
              Se data/cron_okf_process_uploads.xml.
 
              Idempotent: hoppar över artefakter som redan har chunkar, så
-             den kan stå kvar med låg frekvens som säkerhetsnät. -->
+             den kan stå kvar med låg frekvens som säkerhetsnät.
+
+             2026-12-15 (cron-retire-dead-jobs): INGEN LEGACY-ARTEFAKT
+             KVAR ATT RE-EMBEDDA. Mätt i cron.task.log: result_count = 0 i
+             fem körningar i rad (2026-12-11→15, 962–2 158 ms per dygn).
+             ai.memory är pensionerad (material, inte inlärning — se
+             models/ai_memory.py:68) och den nya modellens saknade vektorer
+             fylls av ai_okf_backfill_embeddings. Posten behålls för manuell
+             körning (active=False) men körs inte på schema. -->
         <record id="cron_task_cron_memory_reembed" model="cron.task">
             <field name="name">Minne: re-embedda legacy-artefakter</field>
             <field name="technical_name">ai_memory_reembed</field>
@@ -25,7 +33,7 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">15</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
         </record>
     </data>
 </odoo>
