@@ -14,13 +14,16 @@
              kör, och uppgraderingen faller på
              "Record cannot be modified right now". cron.task har ingen
              sådan spärr, och motorn äger kadens, lås och körhistorik. -->
+        <!-- 2026-12-15 (cron-retire-dead-jobs): samma kadens som
+             ai_bifrost_sync (7 dagar). Båda läser ai.provider mot gateway-
+             katalogen; modellkatalogen ändrar sig inte per dygn. -->
         <record id="cron_task_cron_model_drift_check" model="cron.task">
             <field name="name">AI: Modell-driftkontroll (gateway-katalog)</field>
             <field name="technical_name">ai_model_drift_check</field>
             <field name="module">ai_agent_core</field>
             <field name="model_name">ai.provider</field>
             <field name="method_name">_run_drift_check</field>
-            <field name="interval_number">1</field>
+            <field name="interval_number">7</field>
             <field name="interval_type">days</field>
             <field name="sequence">10</field>
             <field name="active" eval="True"/>
