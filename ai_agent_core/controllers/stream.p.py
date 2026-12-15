@@ -2888,14 +2888,35 @@ def _register_approval(handler, tool_name, args, decision, tool=None):
 
 
 async def _wait_for_approval(handler, request_id, timeout=None):
-    """Vänta på svar. None = ingen svar inom tidsgränsen."""
+    """Vänta på svar. None = ingen svar inom tidsgränsen.
+
+    Svaret kan komma till en ANNAN worker än den som väntar (Odoo kör med
+    flera processer och `/ai/interrupt/respond` landar där klienten råkar
+    träffa). Därför läses beslutet också ur DB-posten (`take_db_decision`) —
+    den väntande processen kan inte se det i sitt eget minne.
+    """
     timeout = APPROVAL_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + timeout
+    poll = 0
     while time.monotonic() < deadline:
         answer = handler.take_approval_response(request_id)
         if answer is not None:
             return answer
+        # DB-läsningen öppnar en egen cursor per gång — läs var 5:e varv
+        # (1 s), inte 5 gånger i sekunden.
+        if poll % 5 == 0:
+            try:
+                decided = handler.take_db_decision(request_id)
+            except Exception:  # noqa: BLE001 — DB-läsning får aldrig fälla väntan
+                decided = None
+            if decided is not None:
+                return decided
+        poll += 1
         await asyncio.sleep(0.2)
+    try:
+        handler.expire_approval(request_id)
+    except Exception:  # noqa: BLE001
+        pass
     return None
 
 

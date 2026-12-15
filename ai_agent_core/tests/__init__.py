@@ -306,3 +306,9 @@ from . import test_cron_task_result
 # /ai/v1/tools/run död (odoo_call_method/odoo_unlink nekades alltid). Utan
 # dessa tester kan självanropet smyga tillbaka obemärkt.
 from . import test_handler_for_uuid_recursion
+
+# hitl-approval-channel-transaction: godkännandeposten skrevs i tools/run-
+# transaktionen (ocommittad, osynlig för poll i en annan worker) och väntan
+# läste bara sin egen minnesdict. Posten skrivs/läses nu i en egen committad
+# transaktion (_approval_env / take_db_decision).
+from . import test_approval_cross_worker

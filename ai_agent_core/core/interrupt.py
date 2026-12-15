@@ -15,6 +15,7 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -440,11 +441,62 @@ class WebUIInterruptHandler(InterruptHandler):
         except Exception:  # noqa: BLE001
             return None
 
+    @contextmanager
+    def _approval_env(self):
+        """Egen, committad transaktion för godkännandeposten.
+
+        VARFÖR (2026-12-14): `/ai/v1/tools/run` håller sin transaktion
+        öppen medan den väntar på svar (upp till 60 s). En rad som skapas
+        där är ocommittad → osynlig för `/ai/interrupt/poll` i en annan
+        worker. Och den väntande transaktionen är REPEATABLE READ: även om
+        en annan worker skrev beslutet skulle den aldrig se det.
+
+        Posten skrivs och läses därför i en egen transaktion som committas
+        direkt. I testläge (TestCursor på testtransaktionen) finns inga
+        andra workers — då används handlerns egen env.
+        """
+        env = self.env
+        registry = getattr(env, 'registry', None) if env is not None else None
+        if registry is None or registry.in_test_mode():
+            yield env
+            return
+        from odoo.api import Environment, SUPERUSER_ID
+        cr = registry.cursor()
+        try:
+            yield Environment(cr, SUPERUSER_ID, {})
+            cr.commit()
+        except Exception:
+            cr.rollback()
+            raise
+        finally:
+            cr.close()
+
+    def _db_approval(self, request_id):
+        """Godkännandeposten ur DB (egen transaktion, färsk snapshot)."""
+        sess = self._session_record()
+        if sess is None:
+            return None
+        try:
+            with self._approval_env() as env:
+                rec = env['ai.coworker.hitl'].sudo().search([
+                    ('session_id', '=', sess.id),
+                    ('action_type', '=', 'tool_approval'),
+                    ('context_hash', '=', request_id),
+                ], limit=1)
+                if not rec:
+                    return None
+                return {
+                    'state': rec.state,
+                    'decision': rec.decision or '',
+                    'context': rec.context or '{}',
+                }
+        except Exception:  # noqa: BLE001
+            return None
+
     def register_approval(self, request):
         """Registrera en väntande godkännandebegäran (DB först)."""
-        model = self._hitl_model()
         sess = self._session_record()
-        if model is not None and sess is not None:
+        if sess is not None:
             # coworker_id och user_id är required på ai.coworker.hitl.
             # Sessionen bär båda (ai_session.py:92 och :2183), så de behöver
             # inte gissas — men saknas de är det ett fel i anroparen, inte
@@ -458,7 +510,7 @@ class WebUIInterruptHandler(InterruptHandler):
                 self.pending_approvals[request.request_id] = request
                 return request
             try:
-                model.create({
+                vals = {
                     'coworker_id': coworker.id,
                     'user_id': approver.id,
                     'session_id': sess.id,
@@ -482,7 +534,9 @@ class WebUIInterruptHandler(InterruptHandler):
                                    if request.risk_class == 'destructive'
                                    else 'high'),
                     'state': 'asked',
-                })
+                }
+                with self._approval_env() as env:
+                    env['ai.coworker.hitl'].sudo().create(vals)
             except Exception as e:  # noqa: BLE001
                 _logger.warning(
                     'HITL-B: kunde inte spara begäran %s i DB (%s) — '
@@ -553,14 +607,28 @@ class WebUIInterruptHandler(InterruptHandler):
             bool: True om begäran fanns och svaret togs emot.
         """
         pending = self.pending_approvals.get(request_id)
+        expected = ''
         if pending is None:
-            return False
-        expected = getattr(pending, 'args_digest', '') or ''
+            # Svaret kan komma till en ANNAN worker än den som väntar —
+            # posten bor i DB, så avtrycket läses därifrån i stället.
+            row = self._db_approval(request_id)
+            if row is None:
+                return False
+            if row['state'] != 'asked':
+                # Redan besvarad (t.ex. dubbelklick) — inget att göra.
+                return False
+            try:
+                expected = json.loads(row['context'] or '{}').get(
+                    'args_digest') or ''
+            except (TypeError, ValueError):
+                expected = ''
+        else:
+            expected = getattr(pending, 'args_digest', '') or ''
         if expected and args_digest != expected:
             _logger.warning(
                 'approval digest mismatch for %s (request %s): '
                 'expected %s, got %s',
-                pending.tool_name, request_id,
+                getattr(pending, 'tool_name', '?'), request_id,
                 (expected or '')[:12], (args_digest or '')[:12])
             return False
         self._approval_responses[request_id] = {
@@ -568,24 +636,25 @@ class WebUIInterruptHandler(InterruptHandler):
             'reason': reason or '',
         }
         self.pending_approvals.pop(request_id, None)
-        # DB-posten stängs så att en annan worker ser beslutet.
-        model = self._hitl_model()
+        # DB-posten stängs i en EGEN committad transaktion så att den
+        # väntande workern (annan process) ser beslutet.
         sess = self._session_record()
-        if model is not None and sess is not None:
+        if sess is not None:
             try:
-                rec = model.search([
-                    ('session_id', '=', sess.id),
-                    ('action_type', '=', 'tool_approval'),
-                    ('context_hash', '=', request_id),
-                    ('state', '=', 'asked'),
-                ], limit=1)
-                if rec:
-                    rec.write({
-                        'state': 'approved' if approved else 'rejected',
-                        'decided_at': fields.Datetime.now(),
-                        'decided_by': self.env.uid,
-                        'decision': reason or '',
-                    })
+                with self._approval_env() as env:
+                    rec = env['ai.coworker.hitl'].sudo().search([
+                        ('session_id', '=', sess.id),
+                        ('action_type', '=', 'tool_approval'),
+                        ('context_hash', '=', request_id),
+                        ('state', '=', 'asked'),
+                    ], limit=1)
+                    if rec:
+                        rec.write({
+                            'state': 'approved' if approved else 'rejected',
+                            'decided_at': fields.Datetime.now(),
+                            'decided_by': self.env.uid,
+                            'decision': reason or '',
+                        })
             except Exception as e:  # noqa: BLE001
                 _logger.warning(
                     'HITL-B: kunde inte stänga DB-posten %s (%s)',
@@ -595,6 +664,46 @@ class WebUIInterruptHandler(InterruptHandler):
     def take_approval_response(self, request_id):
         """Hämta och ta bort ett svar. None = inget svar ännu."""
         return self._approval_responses.pop(request_id, None)
+
+    def take_db_decision(self, request_id):
+        """Har någon annan worker svarat? Läs beslutet ur DB.
+
+        Den väntande workern kan inte se beslutet i sitt eget minne (svaret
+        kom till en annan process) och inte i sin egen transaktion
+        (REPEATABLE READ). Därför läses raden i en egen transaktion.
+        """
+        row = self._db_approval(request_id)
+        if not row or row['state'] not in ('approved', 'rejected'):
+            return None
+        return {
+            'approved': row['state'] == 'approved',
+            'reason': row['decision'] or '',
+        }
+
+    def expire_approval(self, request_id):
+        """Tidsgränsen gick: stäng posten så den inte ligger kvar i kön."""
+        self.pending_approvals.pop(request_id, None)
+        sess = self._session_record()
+        if sess is None:
+            return
+        try:
+            with self._approval_env() as env:
+                rec = env['ai.coworker.hitl'].sudo().search([
+                    ('session_id', '=', sess.id),
+                    ('action_type', '=', 'tool_approval'),
+                    ('context_hash', '=', request_id),
+                    ('state', '=', 'asked'),
+                ], limit=1)
+                if rec:
+                    rec.write({
+                        'state': 'expired',
+                        'decision': 'timeout',
+                        'decided_at': fields.Datetime.now(),
+                    })
+        except Exception as e:  # noqa: BLE001
+            _logger.warning(
+                'HITL-B: kunde inte stänga tidsutgången %s (%s)',
+                request_id, e)
 
     def set_response(self, response: str) -> None:
         """Receive human response from POST endpoint."""
