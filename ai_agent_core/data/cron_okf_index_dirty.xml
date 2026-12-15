@@ -29,7 +29,32 @@
             <field name="interval_number">5</field>
             <field name="interval_type">minutes</field>
             <field name="sequence">5</field>
+            <!-- Tidsbudgeten är OKF_CRON_TIME_BUDGET = 240 s (4 min < 5 min
+                 intervall). Standardgränsen 120 s gjorde att VARJE varv
+                 loggade `exceeded the time limit` (mätt 2026-12-15: 123–
+                 286 s). 300 s = budgeten + marginal: en körning inom
+                 budgeten ska inte larma. Gränsen mäter bara — den avbryter
+                 inte (timeout_seconds är en soft limit i cron_tick). -->
+            <field name="timeout_seconds">300</field>
             <field name="active" eval="True"/>
+        </record>
+        <!-- Ikapp-körning (D5). Kön växer när varvet tar 25 poster och
+             tiden räcker till 25 — den här körningen tar ett STORT batch
+             med samma tidsbudget och stänger av sig själv när kön är tom.
+             `active=False` från början: den är ett verktyg, inte en
+             ständig cron. Slås på när kön behöver jagas ikapp.
+             cron.task har ingen argumentkolumn — därav wrappern. -->
+        <record id="cron_task_cron_okf_catchup" model="cron.task">
+            <field name="name">OKF: Ikapp-körning</field>
+            <field name="technical_name">ai_okf_catchup</field>
+            <field name="module">ai_agent_core</field>
+            <field name="model_name">ai.okf.mixin</field>
+            <field name="method_name">_okf_cron_catchup</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">minutes</field>
+            <field name="sequence">7</field>
+            <field name="timeout_seconds">300</field>
+            <field name="active" eval="False"/>
         </record>
         <record id="cron_task_cron_okf_backfill_embeddings" model="cron.task">
             <field name="name">OKF: Efterfyll saknade vektorer</field>

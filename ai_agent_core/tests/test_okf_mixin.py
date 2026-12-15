@@ -409,6 +409,114 @@ class TestIndexableModels(_OkfTestModel):
         self.assertEqual(self.Mixin._okf_adaptive_cap(25, 10 ** 9),
                          self.Mixin.OKF_CRON_TAK_MAX)
 
+    def test_adaptive_cap_engages_at_the_observed_queue_depth(self):
+        """Taket ska ENGAGERA SIG vid den kö som faktiskt mättes.
+
+        MÄTT 2026-12-15 (ledningssystem): kön låg på 2 500 och varje varv
+        gav `cap = 25` (golvet) i veckor. Med `OKF_CRON_VARV = 288` krävdes
+        `queue_depth / 288 > 25` → kö > 7 200 för att taket ens skulle
+        röra sig — adaptionen var död i hela det intervall där den
+        behövdes.
+
+        Med 48 varv (4 timmar) engagerar den sig vid kö > 1 200.
+        """
+        cap = self.Mixin._okf_adaptive_cap(25, 2500)
+        self.assertGreater(
+            cap, 25,
+            'kö 2 500 gav cap 25 — adaptionen engagerar sig aldrig')
+        self.assertLessEqual(cap, self.Mixin.OKF_CRON_TAK_MAX)
+
+    def test_adaptive_cap_is_still_the_floor_for_a_shallow_queue(self):
+        """En grund kö ska inte höja taket — golvet gäller."""
+        self.assertEqual(self.Mixin._okf_adaptive_cap(25, 100), 25)
+
+    # ── D4 (2026-12-15): batch-golvet ur ir.config_parameter ────────
+
+    def test_batch_floor_comes_from_the_config_parameter(self):
+        """`ai_agent_core.okf_cron_batch` är golvet (task 4.1)."""
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('ai_agent_core.okf_cron_batch', '100')
+        try:
+            self.assertEqual(self.Mixin._okf_cron_batch_floor(), 100)
+            self.assertEqual(
+                self.Mixin._okf_adaptive_cap(
+                    self.Mixin._okf_cron_batch_floor(), 0),
+                100,
+                'en param på 100 ska ge tak 100')
+        finally:
+            ICP.search([
+                ('key', '=', 'ai_agent_core.okf_cron_batch')]).unlink()
+
+    def test_batch_floor_default_is_25(self):
+        """Utan parameter är golvet 25 (samma default som tidigare)."""
+        self.env['ir.config_parameter'].sudo().search([
+            ('key', '=', 'ai_agent_core.okf_cron_batch')]).unlink()
+        self.assertEqual(self.Mixin._okf_cron_batch_floor(), 25)
+
+    def test_an_invalid_batch_floor_falls_back_to_the_default(self):
+        """En trasig parameter ska inte stoppa cronen."""
+        ICP = self.env['ir.config_parameter'].sudo()
+        for bad in ('not-a-number', '0', '-5'):
+            ICP.set_param('ai_agent_core.okf_cron_batch', bad)
+            try:
+                self.assertEqual(
+                    self.Mixin._okf_cron_batch_floor(), 25,
+                    'parametern %r ska falla tillbaka på 25' % bad)
+            finally:
+                ICP.search([
+                    ('key', '=', 'ai_agent_core.okf_cron_batch')]).unlink()
+
+    def test_an_explicit_batch_size_wins_over_the_parameter(self):
+        """Tester och ikapp-wrappern skickar egen siffra — den vinner."""
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('ai_agent_core.okf_cron_batch', '100')
+        try:
+            for i in range(3):
+                self.env['ai.personal.memory'].create({
+                    'user_id': self.env.ref('base.user_admin').id,
+                    'content': 'Explicit batch %s.' % i,
+                    'category': 'fact'})
+            with patch.object(type(self.Mixin), '_okf_indexable_models',
+                              return_value=['ai.personal.memory']):
+                outcome = self.Mixin._okf_cron_index_dirty(batch_size=1)
+            self.assertLessEqual(
+                outcome['result']['count'], 1,
+                'en explicit batch_size=1 ska vinna över parametern')
+        finally:
+            ICP.search([
+                ('key', '=', 'ai_agent_core.okf_cron_batch')]).unlink()
+
+    def test_the_time_budget_still_stops_the_run_after_the_cap_rises(self):
+        """Task 4.3: ett höjt tak får aldrig förlänga körningen.
+
+        `test_time_budget_stops_the_run` (rad 382) jämför returvärdet med
+        ett tal — men `_okf_cron_index_dirty` returnerar kontraktsformen
+        `{'result': ..., 'metrics': ..., 'objects': ...}` sedan
+        cron-task-result-ai. Testet faller därför redan i baslinjen
+        (TypeError: '<=' not supported between 'dict' and 'int'). Det här
+        testet läser `result['count']` i stället och bevisar att
+        deadline-kontrollen gäller även med ett höjt tak.
+        """
+        for i in range(5):
+            self.env['ai.personal.memory'].create({
+                'user_id': self.env.ref('base.user_admin').id,
+                'content': 'Tak-tid ny %s.' % i, 'category': 'fact'})
+        with patch.object(type(self.Mixin), '_okf_indexable_models',
+                          return_value=['ai.personal.memory']), \
+             patch.object(type(self.Mixin), '_okf_index_record',
+                          side_effect=lambda **kw: time.sleep(0.05) or None):
+            start = time.monotonic()
+            outcome = self.Mixin._okf_cron_index_dirty(
+                batch_size=100, time_budget=0.01)
+            elapsed = time.monotonic() - start
+        self.assertLessEqual(
+            outcome['result']['count'], 5,
+            'budgeten ska stoppa körningen')
+        self.assertLess(elapsed, 1.0, 'körningen fick inte förlängas')
+        self.assertGreater(
+            outcome['metrics']['skipped_for_time'], 0,
+            'deadline ska ha hoppat över poster när budgeten tog slut')
+
     def test_cap_does_not_extend_past_time_budget(self):
         """Ett höjt tak får aldrig förlänga körningen (4.2).
 
@@ -652,3 +760,127 @@ class TestQueueStats(_OkfTestModel):
         text = self.env['ai.okf.dashboard']._format_queue_status()
         self.assertIsInstance(text, str)
         self.assertIn('empty', text)
+
+
+@tagged('okf', 'post_install', '-at_install')
+class TestOkfCronCatchup(_OkfTestModel):
+    """Ikapp-körningen (okf-index-catchup D5, task 5.1–5.2).
+
+    `ai_okf_catchup` är ett VERKTYG, inte en ständig cron: den tar ett
+    stort batch med samma tidsbudget och stänger av sig själv när kön är
+    tom. `cron.task` anropar metoden utan argument — därav wrappern.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Mixin = cls.env['ai.okf.mixin']
+
+    def _task(self, active=True):
+        """Skapa (eller hämta) ikapp-tasken för testet.
+
+        `active_test=False`: posten skapas `active=False` i XML (den är ett
+        verktyg, inte en ständig cron) — en vanlig `search` hade inte sett
+        den, och `create` hade därefter krockat på
+        `cron_task_technical_name_uniq`.
+        """
+        Task = self.env['cron.task'].sudo().with_context(active_test=False)
+        task = Task.search([('technical_name', '=', 'ai_okf_catchup')],
+                           limit=1)
+        if not task:
+            task = Task.create({
+                'name': 'OKF: Ikapp-körning',
+                'technical_name': 'ai_okf_catchup',
+                'module': 'ai_agent_core',
+                'model_name': 'ai.okf.mixin',
+                'method_name': '_okf_cron_catchup',
+                'interval_number': 1,
+                'interval_type': 'minutes',
+            })
+        task.write({'active': active})
+        return task
+
+    def test_the_catchup_task_exists_and_calls_the_wrapper(self):
+        """Task 5.1: posten finns och pekar på wrappern."""
+        task = self._task()
+        self.assertEqual(task.model_name, 'ai.okf.mixin')
+        self.assertEqual(task.method_name, '_okf_cron_catchup')
+        self.assertTrue(
+            hasattr(type(self.Mixin), '_okf_cron_catchup'),
+            'wrappern som cron.task anropar måste finnas')
+
+    def test_the_catchup_takes_a_large_batch(self):
+        """Task 5.1: wrappern kör med ett stort batch och samma budget."""
+        seen = {}
+
+        def _fake_index(self_, batch_size=None, time_budget=None):
+            seen['batch_size'] = batch_size
+            return {'result': {'count': 0, 'remaining': 0, 'tokens': 0},
+                    'metrics': {'queue_depth': 1, 'cap': batch_size},
+                    'objects': []}
+
+        with patch.object(type(self.Mixin), '_okf_cron_index_dirty',
+                          _fake_index):
+            outcome = self.Mixin._okf_cron_catchup()
+
+        self.assertGreater(
+            seen['batch_size'], 25,
+            'ikapp-körningen ska ta ett STORT batch, inte golvet 25')
+        self.assertTrue(outcome['metrics'].get('catchup'))
+        self.assertEqual(outcome['metrics']['catchup_batch'],
+                         seen['batch_size'])
+
+    def test_the_catchup_deactivates_itself_on_an_empty_queue(self):
+        """Task 5.2: kön tom → tasken stänger av sig själv."""
+        task = self._task(active=True)
+
+        def _fake_index(self_, batch_size=None, time_budget=None):
+            return {'result': {'count': 0, 'remaining': 0, 'tokens': 0},
+                    'metrics': {'queue_depth': 0, 'cap': batch_size},
+                    'objects': []}
+
+        with patch.object(type(self.Mixin), '_okf_cron_index_dirty',
+                          _fake_index):
+            self.Mixin._okf_cron_catchup()
+
+        self.assertFalse(
+            task.active,
+            'ikapp-körningen ska stänga av sig när kön är tom')
+
+    def test_the_catchup_stays_active_while_the_queue_has_work(self):
+        """Task 5.2: kön har arbete → tasken förblir aktiv."""
+        task = self._task(active=True)
+
+        def _fake_index(self_, batch_size=None, time_budget=None):
+            return {'result': {'count': 25, 'remaining': 2400, 'tokens': 0},
+                    'metrics': {'queue_depth': 2425, 'cap': batch_size},
+                    'objects': []}
+
+        with patch.object(type(self.Mixin), '_okf_cron_index_dirty',
+                          _fake_index):
+            self.Mixin._okf_cron_catchup()
+
+        self.assertTrue(
+            task.active,
+            'ikapp-körningen ska fortsätta medan kön har arbete')
+
+    def test_the_catchup_batch_param_is_read_and_validated(self):
+        """Batchstorleken kan sänkas via systemparametern."""
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('ai_agent_core.okf_cron_catchup_batch', '40')
+        try:
+            self.assertEqual(self.Mixin._okf_cron_catchup_batch(), 40)
+            ICP.set_param('ai_agent_core.okf_cron_catchup_batch', 'nope')
+            self.assertEqual(
+                self.Mixin._okf_cron_catchup_batch(),
+                self.Mixin.OKF_CRON_CATCHUP_DEFAULT)
+        finally:
+            ICP.search([
+                ('key', '=', 'ai_agent_core.okf_cron_catchup_batch')]).unlink()
+
+    def test_deactivation_never_raises_when_the_task_is_missing(self):
+        """En saknad task får inte fälla körningen."""
+        Task = self.env['cron.task'].sudo().with_context(active_test=False)
+        Task.search([('technical_name', '=', 'ai_okf_catchup')]).unlink()
+        # Ska inte kasta
+        self.Mixin._okf_cron_catchup_deactivate()

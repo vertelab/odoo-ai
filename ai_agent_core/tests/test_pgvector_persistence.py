@@ -113,3 +113,41 @@ class TestPgVectorPersistsWithoutPackage(TransactionCase):
         """None ska fortfarande vara NULL — guarden får inte bli en påtvingad vektor."""
         with patch.object(pg_vector, 'Vector', None):
             self.assertIsNone(self.field.convert_to_column(None, self.Memory))
+
+    def test_false_is_no_vector_not_a_type_error(self):
+        """Odoos `False` betyder "inget värde" — det är inte en vektor.
+
+        MÄTT på ledningssystem 2026-12-15: en koncept-rad med
+        `embedding = False` kraschade flushen i `_release_savepoint` med
+        `TypeError: 'bool' object is not iterable` (literal-byggaren
+        `'[' + ','.join(str(float(x)) for x in value) + ']'` itererade en
+        bool). Felet nådde aldrig databasen — det kastades vid flush, och
+        `_release_savepoint` fångade det och släppte savepointen ändå.
+
+        `is False` och inte `not value`: en TOM lista är också falsy men är
+        en (om än värdelös) vektor, och 0 är ett tal.
+        """
+        with patch.object(pg_vector, 'Vector', None):
+            self.assertIsNone(
+                self.field.convert_to_column(False, self.Memory),
+                'False gav ingen vektor men kraschade med TypeError')
+        # Samma sak med paketet installerat — kontrollen ligger FÖRE
+        # Vector-grenen.
+        self.assertIsNone(self.field.convert_to_column(False, self.Memory))
+
+    def test_false_can_be_written_without_crashing_the_flush(self):
+        """Hela vägen: `embedding = False` → write → flush → NULL.
+
+        Det var flush-vägen som kraschade i drift (savepoint-städningen),
+        inte write() — write() lägger bara värdet i cachen.
+        """
+        rec = self._memory('bool-vektor-probe')
+        with patch.object(pg_vector, 'Vector', None):
+            rec.write({'embedding': False})
+            self.env.flush_all()
+        self.env.cr.execute(
+            'SELECT embedding IS NULL FROM ai_personal_memory WHERE id = %s',
+            (rec.id,))
+        self.assertTrue(
+            self.env.cr.fetchone()[0],
+            'embedding = False ska bli NULL i databasen')

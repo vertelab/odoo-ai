@@ -87,6 +87,17 @@ class PgVector(fields.Field):
         """
         if value is None:
             return None
+        if value is False:
+            # Odoo's `False` means "no value" in a relational field. It is
+            # NOT iterable, so the literal builder below raised
+            # `TypeError: 'bool' object is not iterable` (measured on
+            # ledningssystem 2026-12-15: the flush inside
+            # `_release_savepoint` crashed on a concept's `embedding =
+            # False`, `convert_to_column` was called with the boolean).
+            #
+            # `is False` and not `not value`: an EMPTY list is also falsy
+            # but is a real (if useless) vector, and 0 is a number.
+            return None
         # value är en pgvector-literal-sträng "[0.1,0.2,...]" eller list
         if isinstance(value, str):
             value = value.strip()

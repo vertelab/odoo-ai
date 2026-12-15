@@ -1585,7 +1585,18 @@ class AIOkfMixin(models.AbstractModel):
     #: Antal cron-varv kön antas behöva för att tömmas. 5 minuters intervall
     #: × 288 varv = ett dygn. Används bara för att räkna fram det adaptiva
     #: taket — aldrig som ett löfte om att kön är tom då.
-    OKF_CRON_VARV = 288
+    #:
+    #: MÄTT 2026-12-15 (ledningssystem): med 288 varv krävde taket
+    #: `queue_depth / 288 > 25` → `queue_depth > 7 200` för att engagera
+    #: sig. Kön låg på 2 500 → `behov = 9` → `cap = 25` (golvet) varje
+    #: varv, i veckor. Adaptionen var alltså död i hela det intervall där
+    #: den behövdes. 48 varv = 4 timmar: engagerar sig vid kö > 1 200.
+    OKF_CRON_VARV = 48
+
+    #: Systemparameter för batch-golvet. Läses en gång per varv (D7) —
+    #: 1000 poster ska inte ge 1000 get_param-anrop. Default 25.
+    OKF_CRON_BATCH_PARAM = 'ai_agent_core.okf_cron_batch'
+    OKF_CRON_BATCH_DEFAULT = 25
 
     #: Modeller som driver ett interaktivt sökfält och därför garanteras en
     #: minimiandel av varje körning, oavsett hur kön ser ut i övrigt (D4).
@@ -1724,6 +1735,33 @@ class AIOkfMixin(models.AbstractModel):
         return out
 
     @api.model
+    def _okf_cron_batch_floor(self):
+        """Batch-golvet ur `ir.config_parameter` (D4).
+
+        En systemparameter och inte ett klassattribut: Odoos testramverk
+        fäller nya klassattribut på modeller ("Found unexpected attributes
+        on ai.okf.mixin"), och en parameter delas korrekt mellan processer.
+
+        Ett ogiltigt värde (< 1 eller inte ett tal) loggas och faller
+        tillbaka på default — en trasig parameter ska inte stoppa cronen.
+        """
+        raw = self.env['ir.config_parameter'].sudo().get_param(
+            self.OKF_CRON_BATCH_PARAM, self.OKF_CRON_BATCH_DEFAULT)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            _logger.warning(
+                'OKF cron: %s=%r is not a number — using %s',
+                self.OKF_CRON_BATCH_PARAM, raw, self.OKF_CRON_BATCH_DEFAULT)
+            return self.OKF_CRON_BATCH_DEFAULT
+        if value < 1:
+            _logger.warning(
+                'OKF cron: %s=%r is less than 1 — using %s',
+                self.OKF_CRON_BATCH_PARAM, raw, self.OKF_CRON_BATCH_DEFAULT)
+            return self.OKF_CRON_BATCH_DEFAULT
+        return value
+
+    @api.model
     def _okf_adaptive_cap(self, batch_size, queue_depth):
         """Räkna fram körningens tak ur ködjupet (D3).
 
@@ -1738,13 +1776,98 @@ class AIOkfMixin(models.AbstractModel):
         behov = -(-queue_depth // self.OKF_CRON_VARV)  # ceil
         return max(batch_size, min(self.OKF_CRON_TAK_MAX, behov))
 
+    #: Ikapp-körningens batchstorlek (D5). Kön växer när varvet tar 25
+    #: poster och tiden räcker till 25 — ikapp körningen tar ett STORT
+    #: batch med samma tidsbudget. Sätts via `ir.config_parameter` så den
+    #: kan sänkas utan deploy.
+    OKF_CRON_CATCHUP_PARAM = 'ai_agent_core.okf_cron_catchup_batch'
+    OKF_CRON_CATCHUP_DEFAULT = 250
+
     @api.model
-    def _okf_cron_index_dirty(self, batch_size=25, time_budget=None):
+    def _okf_cron_catchup(self):
+        """Ikapp-körning: ett stort batch, samma tidsbudget, stänger av sig.
+
+        `cron.task` anropar metoden UTAN argument (`_run` gör `method()`),
+        så en tunn wrapper behövs för att ge `_okf_cron_index_dirty()` ett
+        stort batch. Den här körningen är ett VERKTYG, inte en ständig
+        cron: den skapas `active=False` och slår av sig själv när kön är
+        tom.
+
+        VARFÖR EN EGEN CRON: `ai_okf_index_dirty` kör var 5:e minut med
+        golvet 25 poster och tidsbudgeten 240 s. När kön vuxit ifrån den
+        (mätt 2026-12-15: 2 500 poster, ~5 mail/varv) tar det månader att
+        komma ifatt. Ett stort batch med samma budget tar 10× fler per
+        varv — men bara så länge tiden räcker, och den avbryter alltid vid
+        deadline (samma loop, samma kontroll).
+
+        AVSTÄNGNINGEN: när `queue_depth == 0` sätter körningen sin egen
+        `cron.task` `active=False`. Att lämna den på en tom kö hade gjort
+        ett varv per minut som gör ingenting — och syns som brus i loggen.
+
+        Returnerar kontraktsformen från `_okf_cron_index_dirty()` (med
+        `metrics['catchup'] = True`) så cron.task-loggen visar vad som
+        hände.
+        """
+        batch_size = self._okf_cron_catchup_batch()
+        outcome = self._okf_cron_index_dirty(batch_size=batch_size)
+        metrics = outcome.get('metrics') or {}
+        metrics['catchup'] = True
+        metrics['catchup_batch'] = batch_size
+        queue_depth = metrics.get('queue_depth') or 0
+        if queue_depth <= 0:
+            self._okf_cron_catchup_deactivate()
+            _logger.info(
+                'OKF catchup: the queue is empty — deactivating the task')
+        else:
+            _logger.info(
+                'OKF catchup: queue_depth %s, batch %s, cap %s',
+                queue_depth, batch_size, metrics.get('cap'))
+        return outcome
+
+    @api.model
+    def _okf_cron_catchup_batch(self):
+        """Ikapp-körningens batchstorlek ur `ir.config_parameter`."""
+        raw = self.env['ir.config_parameter'].sudo().get_param(
+            self.OKF_CRON_CATCHUP_PARAM, self.OKF_CRON_CATCHUP_DEFAULT)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            _logger.warning(
+                'OKF catchup: %s=%r is not a number — using %s',
+                self.OKF_CRON_CATCHUP_PARAM, raw,
+                self.OKF_CRON_CATCHUP_DEFAULT)
+            return self.OKF_CRON_CATCHUP_DEFAULT
+        return value if value > 0 else self.OKF_CRON_CATCHUP_DEFAULT
+
+    @api.model
+    def _okf_cron_catchup_deactivate(self):
+        """Stäng av ikapp-körningen (kön är tom). Idempotent, aldrig fällande.
+
+        Uppslaget går via `technical_name`, inte via xmlid: xmlid kan saknas
+        i en databas där posten skapats manuellt, och en trasig avstängning
+        får aldrig fälla körningen.
+        """
+        try:
+            task = self.env['cron.task'].sudo().search([
+                ('technical_name', '=', 'ai_okf_catchup'),
+            ], limit=1)
+            if task and task.active:
+                task.write({'active': False})
+        except Exception:  # noqa: BLE001 — avstängning får inte fälla körningen
+            _logger.exception(
+                'OKF catchup: could not deactivate the catchup task')
+
+    @api.model
+    def _okf_cron_index_dirty(self, batch_size=None, time_budget=None):
         """Lätt cron: plocka upp flaggade poster, generera OKF-fälten.
 
         Tungt arbete (LLM-sammanfattning, embedding) sker HÄR — aldrig i
         write()-vägen. Flaggan rensas av `_clear_okf_dirty()` efter lyckad
         körning.
+
+        `batch_size=None` (default) → golvet läses ur
+        `ai_agent_core.okf_cron_batch` (D4, default 25). En explicit siffra
+        (tester, dashboarden, ikapp-wrappern) vinner.
 
         Parametern läses EN gång per varv (D7): 1000 poster ska inte ge
         1000 get_param-anrop. Sessionen skapas EN gång (D6).
@@ -1776,6 +1899,9 @@ class AIOkfMixin(models.AbstractModel):
         if time_budget is None:
             time_budget = self.OKF_CRON_TIME_BUDGET
         deadline = time.monotonic() + time_budget
+        if batch_size is None:
+            # Golvet läses EN gång per varv ur systemparametern (D4).
+            batch_size = self._okf_cron_batch_floor()
 
         # Tokenmätningens startpunkt (D6). Sätts FÖRE sessionen skapas så
         # att en session som skapas under körningen inte kan ha rader före
