@@ -1709,7 +1709,8 @@ class AICoworkerSession(models.Model):
         try:
             from odoo.addons.ai_agent_core.core.provider import (
                 Message, ProviderFactory, Role, _run_provider,
-                get_default_provider, get_default_model_name)
+                bifrost_session_headers, get_default_provider,
+                get_default_model_name)
             quest = self.coworker_id
             provider, model_rec = (
                 ProviderFactory.from_coworker(quest) if quest else (None, None))
@@ -1741,7 +1742,11 @@ class AICoworkerSession(models.Model):
                     model=model_name,
                     messages=[Message(role=Role.USER,
                                       content=self._title_prompt(transcript))],
-                    max_tokens=512),
+                    max_tokens=512,
+                    # Sessionskorrelation (T/12802): namngivningen är ett
+                    # gateway-anrop som ska kunna knytas till sessionen.
+                    extra_headers=bifrost_session_headers(
+                        self.gateway_session_id, provider)),
                 provider)
             text = (result.text or '').strip()
             # AgentLoop svarar med platshållare när modellen inte gav något
@@ -2655,7 +2660,8 @@ class AICoworkerSession(models.Model):
         try:
             from odoo.addons.ai_agent_core.core.provider import (
                 Message, ProviderFactory, Role, _run_provider,
-                get_default_provider, get_default_model_name)
+                bifrost_session_headers, get_default_provider,
+                get_default_model_name)
             quest = self.coworker_id
             provider, model_rec = (
                 ProviderFactory.from_coworker(quest) if quest else (None, None))
@@ -2717,7 +2723,9 @@ class AICoworkerSession(models.Model):
                     provider.chat(
                         model=model_name,
                         messages=[Message(role=Role.USER, content=prompt)],
-                        max_tokens=budget),
+                        max_tokens=budget,
+                        extra_headers=bifrost_session_headers(
+                            self.gateway_session_id, provider)),
                     provider)
                 text = (result.text or '').strip()
                 if text:

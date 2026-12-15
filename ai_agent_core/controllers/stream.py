@@ -5373,7 +5373,8 @@ class AIOpenAIAPI(http.Controller):
         import asyncio
         from odoo.addons.ai_agent_core.core.provider import (
             ProviderFactory, get_default_provider, Message, Role,
-            normalize_role_name, resolve_coworker_or_default)
+            bifrost_session_headers, normalize_role_name,
+            resolve_coworker_or_default)
 
         tools = tools or []
         # Turn-trace från klienten (session-observability). None = ingen
@@ -5793,6 +5794,12 @@ class AIOpenAIAPI(http.Controller):
                         system_prompt=system_prompt,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        # Sessionskorrelation (T/12802): Pi-proxyn skickade
+                        # tidigare inga x-bf-*-headers, så gateway-loggen
+                        # saknade session-id och kostnaden gick inte att
+                        # knyta till sessionen.
+                        extra_headers=bifrost_session_headers(
+                            _sess.gateway_session_id, provider),
                     ))
                 finally:
                     # Stäng providerns httpx-klient innan loopen stängs.
@@ -5929,7 +5936,13 @@ class AIOpenAIAPI(http.Controller):
                     max_tokens, _model_budget)
                 max_tokens = _model_budget
 
+            # Sessionskorrelation för stream-vägen (T/12802). Sätts i
+            # generate() från sessionen och läses av _stream() — alltså en
+            # closure-variabel, precis som _dsml.
+            _bifrost_headers = None
+
             def generate():
+                nonlocal _bifrost_headers
                 full_response = []
                 aggregated_tool_calls = []  # (index, {id,name,arguments}) buffrar
                 tool_call_delta_buf = {}   # index → {'id','name','arguments','partial_idx'}
@@ -5994,6 +6007,8 @@ class AIOpenAIAPI(http.Controller):
                         # sessionen från den NYA transaktionen (annars skriver
                         # persist-vägen på en död cache).
                         _sess_id = _sess.id
+                        _bifrost_headers = bifrost_session_headers(
+                            _sess.gateway_session_id, provider)
                     except Exception:
                         _gen_cr.close()
                         raise
@@ -6019,6 +6034,9 @@ class AIOpenAIAPI(http.Controller):
                             system_prompt=_gen_sys_prompt,
                             temperature=temperature,
                             max_tokens=max_tokens,
+                            # Sessionskorrelation (T/12802): se den
+                            # icke-strömmande vägen ovan.
+                            extra_headers=_bifrost_headers,
                         ):
                             if event.type == 'thinking':
                                 # DeepSeek/OpenRouter reasoning — vidarebefordra

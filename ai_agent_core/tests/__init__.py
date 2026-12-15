@@ -69,6 +69,8 @@ from . import test_pi_session_link
 # Gateway-sessionsidentiteten (gateway-anropseffektivitet D1): stabilt id
 # skilt från visningsnamnet, så korrelationen mot gateway-loggen matchar.
 from . import test_gateway_session_identity
+# x-bf-session-id på Pi-proxyn, namngivningen och eftermälet (T/12802).
+from . import test_bifrost_session_header_wiring
 # Katalogcache + circuit breaker (gateway-anropseffektivitet D2-D4).
 from . import test_gateway_catalog_breaker
 # pi-message-persist-dedup: samma Pi-post ger en rad, retry-anrop bevaras.
