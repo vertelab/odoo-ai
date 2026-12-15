@@ -3629,7 +3629,13 @@ class AIOkfConcept(models.Model):
         if provider._embedding_rate_limited():
             return [None] * len(chunk), True, len(chunk)
 
-        if vectors and len(vectors) == len(chunk):
+        # `_get_embedding_batch` SÄLJER inte felet uppåt: den loggar och
+        # returnerar `[None] * n`. En lista av None är TRUTHY och har rätt
+        # längd — så `vectors and len(...) == len(chunk)` räknade en
+        # avvisad batch som lyckad. Det var felet 2026-12-15: 64 koncept
+        # gav HTTP 400 och körningen rapporterade "0 av 64 fick vektor"
+        # utan att halvera. En lyckad batch har en vektor i varje post.
+        if vectors and len(vectors) == len(chunk) and any(vectors):
             return vectors, False, len(chunk)
 
         if len(chunk) == 1:

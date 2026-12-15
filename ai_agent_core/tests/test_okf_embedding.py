@@ -653,8 +653,11 @@ class TestEmbeddingBackfill(common.TransactionCase):
             inputs = kw.get('inputs') or []
             sizes.append(len(inputs))
             if len(inputs) > 16:
-                # Samma svar som levande mistral-embed ger för stora batchar
-                return None
+                # Samma svar som `_get_embedding_batch` ger när providern
+                # avvisar: den sväljer felet och returnerar [None] * n.
+                # En lista av None är TRUTHY — därför måste halvningen
+                # jämföra innehållet, inte bara längden.
+                return [None] * len(inputs)
             return [vec] * len(inputs)
 
         with ExitStack() as stack:
