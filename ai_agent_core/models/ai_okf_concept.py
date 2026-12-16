@@ -847,8 +847,13 @@ class AIOkfConcept(models.Model):
         # Konceptet är ett DOKUMENT som senare ska hittas av en fråga —
         # alltså 'search_document'. Att utelämna input_type får gatewayen
         # att hänga i 45 s och ge tyst None (mätt 2026-09-14).
+        #
+        # `model` skickas INTE: `_get_embedding` använder då hela kedjan
+        # (`_embedding_model_chain()`), inte bara den första modellen.
+        # Att skicka den första modellen explicit kortade kedjan till en
+        # (embedding-fallback-chain).
         vector = provider._get_embedding(
-            model=model, input=text, input_type='search_document')
+            input=text, input_type='search_document')
         if not vector:
             _logger.warning(
                 'OKF: embedding failed for concept %r (provider=%s, model=%s)',
@@ -3617,9 +3622,10 @@ class AIOkfConcept(models.Model):
         """
         texts = [text for _c, text in chunk]
         try:
+            # `model` skickas INTE: `_get_embedding_batch` använder då hela
+            # kedjan (`_embedding_model_chain()`), inte bara den första.
             vectors = provider._get_embedding_batch(
-                model=model, inputs=texts,
-                input_type='search_document')
+                inputs=texts, input_type='search_document')
         except Exception as e:  # noqa: BLE001
             _logger.warning(
                 'OKF backfill: batch-embedding misslyckades (%s texter): %s',
@@ -3643,8 +3649,7 @@ class AIOkfConcept(models.Model):
             # gång. Blir det inget är raden ett riktigt fel, inte en för
             # stor batch.
             vector = provider._get_embedding(
-                model=model, input=texts[0],
-                input_type='search_document')
+                input=texts[0], input_type='search_document')
             if provider._embedding_rate_limited():
                 return [None], True, 1
             return [vector], False, 1
