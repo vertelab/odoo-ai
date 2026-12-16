@@ -52,6 +52,7 @@ class AIOkfConcept(models.Model):
         """
         res = super()._auto_init()
         self._create_okf_sql_functions()
+        self._create_okf_documents_view()
         return res
 
     @api.model
@@ -108,6 +109,78 @@ class AIOkfConcept(models.Model):
                 RETURN v_count > 0;
             END;
             $$;
+        """)
+
+    @api.model
+    def _create_okf_documents_view(self):
+        """Idempotent: CREATE OR REPLACE VIEW okf_documents.
+
+        Vyn är en projektion av `ai_okf_concept` — inget samlas in, inget
+        kopieras. Den formaterar om fälten som redan finns till ett dokument:
+
+          doc_path      'docs/' || concept_key || '.md' — stabil adress,
+                        härledd ur concept_key (kanoniskt <modell>,<id>),
+                        samma ref som okf_links bär.
+          okf_markdown  YAML-frontmatter (type, title, status, source, tags,
+                        links) + summary + source_text.
+          needs_review  write_date > reviewed_at — en jämförelse i läsningen,
+                        inte en flagga som skrivs.
+
+        En VIEW, inte en MATERIALIZED VIEW: en enskild rad via doc_path är
+        snabb (index på concept_key), och listning går via `_okf_search` —
+        inte via vyn. En materialiserad kopia vore en andra sanning som kan
+        glida isär.
+        """
+        cr = self.env.cr
+        cr.execute("""
+            CREATE OR REPLACE VIEW okf_documents AS
+            SELECT
+                c.id AS concept_id,
+                c.concept_key,
+                'docs/' || c.concept_key || '.md' AS doc_path,
+                c.title,
+                c.status,
+                c.scope,
+                c.source_ref,
+                c.write_date,
+                c.reviewed_at,
+                (c.reviewed_at IS NULL
+                 OR c.write_date > c.reviewed_at) AS needs_review,
+                '---' || E'\n'
+                || 'type: ' || COALESCE(NULLIF(at.name, ''), 'concept')
+                    || E'\n'
+                || 'title: ' || COALESCE(NULLIF(c.title, ''), c.concept_key)
+                    || E'\n'
+                || 'status: ' || COALESCE(c.status, '') || E'\n'
+                || 'source: ' || COALESCE(c.source_ref, '') || E'\n'
+                || 'tags:' || COALESCE(
+                    (SELECT E'\n' || string_agg('  - ' || t.name, E'\n'
+                                                ORDER BY t.name)
+                       FROM ai_okf_concept_tag_rel r
+                       JOIN ai_okf_tag t ON t.id = r.tag_id
+                      WHERE r.concept_id = c.id), '')
+                    || E'\n'
+                || 'links:' || COALESCE(
+                    (SELECT E'\n' || string_agg(
+                                '  - docs/' || (l->>'ref') || '.md',
+                                E'\n' ORDER BY l->>'ref')
+                       FROM jsonb_array_elements(
+                                CASE
+                                  WHEN jsonb_typeof(c.okf_links) = 'array'
+                                  THEN c.okf_links
+                                  ELSE '[]'::jsonb
+                                END) AS l
+                      WHERE l->>'ref' IS NOT NULL
+                        AND l->>'ref' <> ''), '')
+                    || E'\n'
+                || '---' || E'\n\n'
+                || COALESCE(c.summary, '')
+                || CASE WHEN COALESCE(c.source_text, '') <> ''
+                        THEN E'\n\n' || c.source_text
+                        ELSE '' END AS okf_markdown
+            FROM ai_okf_concept c
+            LEFT JOIN ai_artifact_type at ON at.id = c.artifact_type_id
+            WHERE COALESCE(c.archived, FALSE) = FALSE
         """)
 
     # ── Tre ägar-scopes (exakt en ska vara satt) ──
@@ -273,6 +346,11 @@ class AIOkfConcept(models.Model):
     archived = fields.Boolean(
         string='Archived', default=False,
         help='Global soft delete — removed from ALL search and injection. Set by the retention cron once the deadline has passed; the row remains so the purge can be traced and undone.')
+    reviewed_at = fields.Datetime(
+        string='Reviewed At',
+        help='When someone actually reviewed the document. `needs_review` in '
+             'the okf_documents view is the comparison write_date > '
+             'reviewed_at — not a flag that is written on every change.')
 
     # `archived` är INTE modellens active-fält: Odoo 18 tillåter bara
     # `active`/`x_active` som `_active_name` (assert i models._setup_base).

@@ -2181,6 +2181,29 @@ def builtin_tools() -> list[Tool]:
             source="odoo_model",
         ),
         Tool(
+            name="read_okf_document",
+            description=(
+                "Read an OKF document as Markdown (YAML frontmatter + body) "
+                "by its doc_path, e.g. 'docs/res.partner,405.md'. The "
+                "frontmatter carries tags and links — a link is a doc_path "
+                "you can read with the same tool."),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "doc_path": {
+                        "type": "string",
+                        "description": (
+                            "The document address (docs/<concept_key>.md) or "
+                            "the bare concept_key (<model>,<id>)."),
+                    },
+                },
+                "required": ["doc_path"],
+            },
+            handler=_tool_read_okf_document,
+            risk_level="read_only",
+            source="odoo_model",
+        ),
+        Tool(
             name="delegate_task",
             description=(
                 "Place an assignment with a colleague (ai.coworker) in your department. Use it when the task is outside your own ability but within your department (sideways) or below you (down) — e.g. an accounting coworker asking an operations coworker to check the logs. Delegation NEVER goes upward (that is escalation) or across departments. The assignment carries your trust level and is carried out by the colleague at their own pace (heartbeat); you get the answer from there. See the colleague catalog in the system prompt for valid recipients."
@@ -4096,6 +4119,57 @@ def _tool_okf_search(env, query='', scope='company', limit=10, period=''):
         return json.dumps(payload, default=str)
     except Exception as e:
         return json.dumps({"error": f"okf_search failed: {e}"})
+
+
+def _tool_read_okf_document(env, doc_path=''):
+    """Read an OKF document by its doc_path — returns its Markdown.
+
+    The address is `docs/<concept_key>.md` (the same ref that okf_links
+    carries). The lookup goes via concept_key (indexed) — the view is for a
+    single row, not for listing (listing goes through `_okf_search`).
+
+    `doc_path` may also be given as the bare concept_key (`<model>,<id>`).
+    """
+    import json as _json
+    if not doc_path or not str(doc_path).strip():
+        return _missing_argument_error(
+            'doc_path', 'a document address such as docs/res.partner,405.md',
+            example='docs/res.partner,405.md',
+            tool_name='read_okf_document',
+            next_step=('Pass the doc_path from a link in the frontmatter, or '
+                       'search with okf_search to find one.')).to_json()
+    if 'ai.okf.concept' not in env:
+        return json.dumps({"error": "OKF not available"})
+    path = str(doc_path).strip()
+    if path.startswith('docs/'):
+        path = path[len('docs/'):]
+    if path.endswith('.md'):
+        path = path[:-len('.md')]
+    if not path:
+        return json.dumps({"error": "Invalid doc_path: %s" % doc_path})
+    try:
+        Concept = env['ai.okf.concept']
+        keys = Concept._okf_lookup_keys(path)
+        rec = Concept.search([('concept_key', 'in', keys)], limit=1)
+        if not rec:
+            return _missing_record_error(
+                'ai.okf.concept', path, tool_name='read_okf_document',
+                parameter='doc_path').to_json()
+        env.cr.execute(
+            "SELECT okf_markdown, needs_review FROM okf_documents "
+            "WHERE concept_id = %s", (rec.id,))
+        row = env.cr.fetchone()
+        if not row:
+            return _missing_record_error(
+                'okf_documents', path, tool_name='read_okf_document',
+                parameter='doc_path').to_json()
+        return _json.dumps({
+            'doc_path': 'docs/%s.md' % rec.concept_key,
+            'okf_markdown': row[0],
+            'needs_review': bool(row[1]),
+        })
+    except Exception as e:
+        return _internal_error('read_okf_document', e).to_json()
 
 
 # ---------------------------------------------------------------------------
