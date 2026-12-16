@@ -315,3 +315,9 @@ from . import test_handler_for_uuid_recursion
 # läste bara sin egen minnesdict. Posten skrivs/läses nu i en egen committad
 # transaktion (_approval_env / take_db_decision).
 from . import test_approval_cross_worker
+
+# legacy-okf-indexer-duplicates: de sex legacy-indexerarna skrev samma poster
+# som ai_okf_index_dirty med en egen nyckelrymd (`partner,<id>` ...). Nu är de
+# avstängda, website_ai autoinstallerar och migrationen 18.0.2.0.125 arkiverar
+# de befintliga dubbletterna (arkivera, inte radera).
+from . import test_legacy_okf_indexer_duplicates

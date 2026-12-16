@@ -14,7 +14,24 @@
              skrivs vid modulladdning kan inte uppdateras medan jobbet
              kör, och uppgraderingen faller på
              "Record cannot be modified right now". cron.task har ingen
-             sådan spärr, och motorn äger kadens, lås och körhistorik. -->
+             sådan spärr, och motorn äger kadens, lås och körhistorik.
+
+             LEGACY-INDEXERARNA ÄR AVSTÄNGDA (legacy-okf-indexer-duplicates,
+             design D1). De skrev samma poster som ai_okf_index_dirty men
+             med en egen nyckelrymd (`partner,<id>`, `dms,<id>`,
+             `website,<id>`, `knowledge,<id>`, `strategy,<id>`) — en
+             dubblett per post. Vägen som gäller är okf_dirty-flaggan och
+             den kanoniska nyckeln `'<modell>,<id>'` (res.partner,<id>,
+             dms.file,<id>, website.page,<id> ...). Metoderna finns kvar i
+             ai.company.memory för manuell körning; posterna behålls i
+             registret men är `active = False`.
+
+             ai_company_memory_mgmt_summary är INTE avstängd: den skriver
+             `mgmt_summary`, en sammanfattning utan kanonisk motsvarighet
+             (design D4).
+
+             `disabled_reason` är obligatorisk när active=False
+             (cron_tick 18.0.2.6.0). -->
         <record id="cron_task_cron_company_memory_nightly" model="cron.task">
             <field name="name">Company Memory Nightly Consolidation</field>
             <field name="technical_name">ai_company_memory_nightly</field>
@@ -26,6 +43,8 @@
             <field name="sequence">5</field>
             <field name="active" eval="True"/>
         </record>
+        <!-- Legacy: skriver `partner,<id>` — ersatt av ai_okf_index_dirty
+             med nyckeln `res.partner,<id>` (okf_dirty på res.partner). -->
         <record id="cron_task_cron_company_memory_partners" model="cron.task">
             <field name="name">Company Memory Partner Customers</field>
             <field name="technical_name">ai_company_memory_partners</field>
@@ -35,8 +54,12 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'partner,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical key 'res.partner,&lt;id&gt;' (okf_dirty on res.partner).</field>
         </record>
+        <!-- Legacy: skriver `partner,<id>` (samma nyckelrymd som
+             partners) — ersatt av ai_okf_index_dirty med nyckeln
+             `res.partner,<id>`. -->
         <record id="cron_task_cron_company_memory_suppliers" model="cron.task">
             <field name="name">Company Memory Partner Suppliers</field>
             <field name="technical_name">ai_company_memory_suppliers</field>
@@ -46,8 +69,11 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'partner,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical key 'res.partner,&lt;id&gt;' (okf_dirty on res.partner).</field>
         </record>
+        <!-- Legacy: skriver `knowledge,<id>` — ersatt av ai_okf_index_dirty
+             med nyckeln `knowledge.article,<id>` (okf_dirty). -->
         <record id="cron_task_cron_company_memory_knowledge" model="cron.task">
             <field name="name">Company Memory Knowledge Articles</field>
             <field name="technical_name">ai_company_memory_knowledge</field>
@@ -57,8 +83,12 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'knowledge,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical key 'knowledge.article,&lt;id&gt;' (okf_dirty).</field>
         </record>
+        <!-- Legacy: skriver `dms,<id>` / `attachment,<id>` — ersatt av
+             ai_okf_index_dirty med nycklarna `dms.file,<id>` och
+             `dms.directory,<id>` (okf_dirty). -->
         <record id="cron_task_cron_company_memory_dms" model="cron.task">
             <field name="name">Company Memory DMS Documents</field>
             <field name="technical_name">ai_company_memory_dms</field>
@@ -68,8 +98,12 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'dms,&lt;id&gt;' / 'attachment,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical keys 'dms.file,&lt;id&gt;' and 'dms.directory,&lt;id&gt;' (okf_dirty).</field>
         </record>
+        <!-- Legacy: skriver `website,<id>` — ersatt av ai_okf_index_dirty
+             med nyckeln `website.page,<id>` (okf_dirty; website_ai
+             autoinstallerar, design D5). -->
         <record id="cron_task_cron_company_memory_website" model="cron.task">
             <field name="name">Company Memory Website RAG</field>
             <field name="technical_name">ai_company_memory_website</field>
@@ -79,8 +113,12 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'website,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical key 'website.page,&lt;id&gt;' (okf_dirty; website_ai auto-installs).</field>
         </record>
+        <!-- Legacy: skriver `strategy,<id>` — ingen kanonisk motsvarighet
+             (ai.company.memory är legacy-tabellen). Avstängd enligt design
+             D1; metoden finns kvar för manuell körning. -->
         <record id="cron_task_cron_company_memory_strategy" model="cron.task">
             <field name="name">Company Memory Strategy</field>
             <field name="technical_name">ai_company_memory_strategy</field>
@@ -90,7 +128,8 @@
             <field name="interval_number">1</field>
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
-            <field name="active" eval="True"/>
+            <field name="active" eval="False"/>
+            <field name="disabled_reason">Legacy indexer: writes concept_key 'strategy,&lt;id&gt;' from the legacy ai.company.memory table. No canonical equivalent — switched off with the other legacy indexers (legacy-okf-indexer-duplicates D1).</field>
         </record>
         <record id="cron_task_cron_company_memory_mgmt_summary" model="cron.task">
             <field name="name">Company Memory Management Summary</field>

@@ -3,7 +3,7 @@
 {
     'name': 'AI: Agent Core',
     # Version = <Odoo series> + module version. Bump the module version in ALL branches.
-    'version': '2.0.115',
+    'version': '2.0.125',
     'summary': 'AI Agent Core — Org-stomme, heartbeat, onboarding, task-system',
     'category': 'AI Orchestration',
     'description': """
@@ -82,6 +82,7 @@
         'data/cron_okf_retention.xml',
         'data/cron_memory_reembed.xml',
         'data/cron_company_memory_indexers.xml',
+        'data/cron_company_identity.xml',
         'data/okf_migrate_legacy.xml',
         'data/skill_odoo_core.xml',
         # push-notification (4.2): ligger efter builtin_tools_seed.xml

@@ -2,6 +2,7 @@
 """res.company — Company memory integration."""
 
 from odoo import models, fields, api
+import hashlib
 import logging
 
 _logger = logging.getLogger(__name__)
@@ -250,38 +251,31 @@ class ResCompany(models.Model):
         _logger.info('Website RAG index complete for %s (%d chars)',
                      website, len(markdown_content))
 
-    def _suggest_identity(self):
-        """Use AI to suggest updated mission and values from website RAG."""
+    def _identity_prompt(self, website_text):
+        """Bygg prompten för mission/values ur en webbplatstext.
+
+        Samma prompt som `_suggest_identity()` använde (RAG-bilagans text),
+        men delad så att både knappen (RAG) och cronen (website.page) får
+        samma formulering.
+        """
         self.ensure_one()
-
-        if not self.website_rag_attachment_id:
-            raise ValueError('No website RAG found. Index the website first.')
-
-        # Build prompt
-        rag_attachment = self.website_rag_attachment_id.sudo()
-        rag_content = rag_attachment.raw.decode('utf-8') if rag_attachment.raw else ''
-
-        lines = ['You are a consultant helping companies formulate their mission and values.']
+        from odoo.tools import html2plaintext
+        lines = ['You are a consultant helping companies formulate their '
+                 'mission and values.']
         lines.append('')
-
         if self.company_mission:
-            from odoo.tools import html2plaintext
-            current_mission = html2plaintext(self.company_mission)
             lines.append('## Nuvarande mission')
-            lines.append(current_mission)
+            lines.append(html2plaintext(self.company_mission))
             lines.append('')
-
         if self.company_values:
-            from odoo.tools import html2plaintext
-            current_values = html2plaintext(self.company_values)
             lines.append('## Nuvarande values')
-            lines.append(current_values)
+            lines.append(html2plaintext(self.company_values))
             lines.append('')
-
         lines.append('## Content from the company website')
-        lines.append(rag_content[:8000])  # Limit context
+        lines.append((website_text or '')[:8000])
         lines.append('')
-        lines.append('Propose an updated mission and values based on the website content.')
+        lines.append('Propose an updated mission and values based on the '
+                     'website content.')
         lines.append('Build on the existing mission/values if they exist.')
         lines.append('')
         lines.append('Svara exakt i detta format:')
@@ -289,27 +283,26 @@ class ResCompany(models.Model):
         lines.append('<mission text>')
         lines.append('VALUES:')
         lines.append('<values text>')
+        return '\n'.join(lines)
 
-        prompt = '\n'.join(lines)
+    def _suggest_identity_from_text(self, website_text):
+        """Föreslå mission/values ur en text och skriv fälten.
 
+        Returnerar antalet skrivna fält (0 när inget ändrades eller när
+        ingen provider fanns).
+        """
+        self.ensure_one()
+        if not website_text:
+            return 0
+        prompt = self._identity_prompt(website_text)
         try:
-            # Kanonisk provider-kedja. `provider._chat_completion` FINNS
-            # INTE — ett anrop gav AttributeError som svaldes av except
-            # och gjorde knappen till en tyst no-op.
-            import asyncio
             from odoo.addons.ai_agent_core.core.provider import (
                 Message, Role, _run_provider, get_default_provider,
                 get_default_model_name)
-
             provider, model_rec = get_default_provider(self.env)
             if not provider:
-                _logger.error(
-                    'Identity proposal: no provider available')
-                return
-
-            # En enda provider-chat, ingen loop: förslaget är ett anrop
-            # utan verktyg (structural-discipline-gates 3.3).
-            # B7: stäng providern — annars lämnas httpx-tasken pending.
+                _logger.error('Identity proposal: no provider available')
+                return 0
             raw = _run_provider(
                 provider.chat(
                     model=(model_rec and model_rec._get_api_name())
@@ -318,41 +311,122 @@ class ResCompany(models.Model):
                     max_tokens=2000),
                 provider)
             response_text = (raw.text or '').strip()
-
-            # Parse response
-            mission = ''
-            values = ''
-            in_mission = False
-            in_values = False
-            for line in response_text.split('\n'):
-                if line.strip().upper().startswith('MISSION:'):
-                    in_mission = True
-                    in_values = False
-                    mission = line.split(':', 1)[1].strip() if ':' in line else ''
-                elif line.strip().upper().startswith('VALUES:'):
-                    in_mission = False
-                    in_values = True
-                    values = line.split(':', 1)[1].strip() if ':' in line else ''
-                elif in_mission:
-                    mission += ' ' + line.strip()
-                elif in_values:
-                    values += ' ' + line.strip()
-
-            now = fields.Datetime.now()
-            update_vals = {}
-            if mission.strip():
-                update_vals['company_mission'] = f'<p>{mission.strip()}</p>'
-                update_vals['company_mission_last_review'] = now
-            if values.strip():
-                update_vals['company_values'] = f'<p>{values.strip()}</p>'
-                update_vals['company_values_last_review'] = now
-
-            if update_vals:
-                self.write(update_vals)
-                _logger.info('Identity suggestion applied for %s', self.name)
-
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — best-effort
             _logger.error('Identity suggestion failed: %s', e)
+            return 0
+
+        mission = ''
+        values = ''
+        in_mission = False
+        in_values = False
+        for line in response_text.split('\n'):
+            if line.strip().upper().startswith('MISSION:'):
+                in_mission = True
+                in_values = False
+                mission = line.split(':', 1)[1].strip() if ':' in line else ''
+            elif line.strip().upper().startswith('VALUES:'):
+                in_mission = False
+                in_values = True
+                values = line.split(':', 1)[1].strip() if ':' in line else ''
+            elif in_mission:
+                mission += ' ' + line.strip()
+            elif in_values:
+                values += ' ' + line.strip()
+
+        now = fields.Datetime.now()
+        update_vals = {}
+        if mission.strip():
+            update_vals['company_mission'] = f'<p>{mission.strip()}</p>'
+            update_vals['company_mission_last_review'] = now
+        if values.strip():
+            update_vals['company_values'] = f'<p>{values.strip()}</p>'
+            update_vals['company_values_last_review'] = now
+        if update_vals:
+            self.write(update_vals)
+            _logger.info('Identity suggestion applied for %s', self.name)
+        return len(update_vals)
+
+    def _suggest_identity(self):
+        """Use AI to suggest updated mission and values from website RAG."""
+        self.ensure_one()
+
+        if not self.website_rag_attachment_id:
+            raise ValueError('No website RAG found. Index the website first.')
+
+        rag_attachment = self.website_rag_attachment_id.sudo()
+        rag_content = (rag_attachment.raw.decode('utf-8')
+                       if rag_attachment.raw else '')
+        self._suggest_identity_from_text(rag_content)
+
+    # ── Company identity over time (legacy-okf-indexer-duplicates D6) ──
+
+    def _identity_website_text(self):
+        """Webbplatsens innehåll att jämföra mission/values mot.
+
+        Källor, i ordning:
+
+        1. `website.page` — publicerade sidor (website_ai lägger
+           `ai.okf.mixin` på modellen; okf_body är sidans text).
+        2. `website_rag_attachment_id` — den crawlade RAG-filen på bolaget
+           (res.company.website_rag_attachment_id, skapad av
+           `_index_website()`).
+
+        Returnerar en sträng (tom när ingen källa har innehåll).
+        """
+        self.ensure_one()
+        parts = []
+        if 'website.page' in self.env:
+            pages = self.env['website.page'].sudo().search([
+                ('is_published', '=', True),
+                ('website_id.company_id', '=', self.id),
+            ])
+            for page in pages:
+                body = page._okf_body_source() if hasattr(
+                    page, '_okf_body_source') else ''
+                if body:
+                    parts.append(body.strip())
+        if not parts and self.website_rag_attachment_id:
+            try:
+                raw = self.website_rag_attachment_id.sudo().raw or b''
+                text = raw.decode('utf-8', errors='ignore')
+                if text.strip():
+                    parts.append(text.strip())
+            except Exception as e:  # noqa: BLE001 — best-effort-källa
+                _logger.warning(
+                    'Company identity: could not read website RAG: %s', e)
+        return '\n\n'.join(parts)
+
+    @api.model
+    def _cron_update_company_identity(self):
+        """Uppdatera company_mission / company_values över tid (D6).
+
+        Läser webbplatsens innehåll och bolagets tidigare värden i fälten
+        och skriver bara när webbplatsens innehåll har ändrats sedan förra
+        körningen. Jämförelsen sparas i `ir.config_parameter`
+        (`ai_agent_core.identity_website_hash.<company_id>`) — en
+        engångsspegling vore fel: fälten ska följa webbplatsen över tid.
+
+        Returnerar {'updated': n, 'unchanged': n}.
+        """
+        updated = 0
+        unchanged = 0
+        Param = self.env['ir.config_parameter'].sudo()
+        for company in self.sudo().search([]):
+            text = company._identity_website_text()
+            if not text:
+                unchanged += 1
+                continue
+            digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+            key = 'ai_agent_core.identity_website_hash.%s' % company.id
+            if Param.get_param(key) == digest:
+                unchanged += 1
+                continue
+            company._suggest_identity_from_text(text)
+            Param.set_param(key, digest)
+            updated += 1
+        _logger.info(
+            'Company identity: %d updated, %d unchanged', updated, unchanged)
+        return {'updated': updated, 'unchanged': unchanged}
 
     # ── Organization Goals (OKR) ──
     company_objective_ids = fields.One2many(

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <!-- Cron: company_mission / company_values uppdateras över tid
+             (legacy-okf-indexer-duplicates D6).
+
+             Läser webbplatsens innehåll (website.page / website RAG) och
+             bolagets tidigare värden i fälten och skriver bara när
+             webbplatsens innehåll har ändrats sedan förra körningen
+             (jämförelsen sparas som en hash i ir.config_parameter).
+             En engångsspegling vore fel: fälten ska följa webbplatsen. -->
+        <record id="cron_task_cron_company_identity" model="cron.task">
+            <field name="name">Company Identity: mission and values from the website</field>
+            <field name="technical_name">ai_company_identity_update</field>
+            <field name="module">ai_agent_core</field>
+            <field name="model_name">res.company</field>
+            <field name="method_name">_cron_update_company_identity</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="sequence">6</field>
+            <field name="active" eval="True"/>
+        </record>
+    </data>
+</odoo>
