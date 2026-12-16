@@ -8404,7 +8404,8 @@ class AICoworker(models.Model):
                         history=history,
                         interrupt_handler=interrupt_handler,
                         uid=self.env.uid,
-                        context=dict(self.env.context))
+                        context=dict(self.env.context),
+                        context_injection=context_injection)
                 except Exception as _e:  # noqa: BLE001
                     _nested_result['error'] = _e
 
@@ -11642,7 +11643,7 @@ def _run_learn_in_env(dbname, quest_id, session_id):
 def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
                          force_model=None, force_agent=None, session_id=None,
                          history=None, interrupt_handler=None, uid=None,
-                         context=None):
+                         context=None, context_injection=None):
     """Kör coworker.run() i en dedikerad tråd med egen DB-cursor/env.
 
     Nested-loop guard (2026-08-31): när run() anropas inifrån en redan
@@ -11663,4 +11664,5 @@ def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
         return coworker.run(
             prompt, system_prompt=system_prompt, force_model=force_model,
             force_agent=force_agent, session=session, history=history,
-            interrupt_handler=interrupt_handler)
+            interrupt_handler=interrupt_handler,
+            context_injection=context_injection)
