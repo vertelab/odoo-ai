@@ -50,6 +50,10 @@ _BREAKER_TABLE = {}
 # och returnerar [None] * n, så statuskoden kommer annars aldrig tillbaka
 # till anroparen.
 _EMBED_STATUS_TABLE = {}
+# Breaker per (provider_id, model) för embeddings. En modell kan vara slut medan
+# en annan i samma providers kedja är ledig — chat-breakern (`_BREAKER_TABLE`)
+# är nycklad på provider.id och kan därför inte användas här.
+_EMBED_BREAKER = {}
 
 
 class _PermanentEmbeddingError(requests.exceptions.ConnectionError):
@@ -1175,6 +1179,10 @@ class AIProvider(models.Model):
         'Embedding-modell',
         help='Model id sent to the provider. Must be an explicit model id — Bifrost rejects generative combo models with "Generative combos cannot be used for embeddings".',
     )
+    embedding_models = fields.Char(
+        'Embedding models (chain)',
+        help='Comma-separated embedding models in priority order. The first one that answers is used; a model that rejects (402/403/404/429) is skipped for a breaker period. Empty = use embedding_model alone.',
+    )
     embedding_dim = fields.Integer(
         'Embedding-dimension',
         help='The dimension the provider returns. Must match the column ai_okf_concept.embedding = vector(1024).',
@@ -1213,9 +1221,79 @@ class AIProvider(models.Model):
     # 'text-embedding-3-small', som Bifrost avvisar (000/401). Att låta
     # konstanten vinna hade gjort inställningen till dekoration.
     def _effective_embedding_model(self, model=None):
-        """Modell-id med rätt prioritet: argument → fält → konstant."""
+        """Modell-id med rätt prioritet: argument → kedjan → fält → konstant."""
         self.ensure_one()
-        return model or self.embedding_model or self.DEFAULT_EMBEDDING_MODEL
+        if model:
+            return model
+        chain = self._embedding_model_chain()
+        if chain:
+            return chain[0]
+        return self.embedding_model or self.DEFAULT_EMBEDDING_MODEL
+
+    def _embedding_model_chain(self):
+        """Modellerna i prioritetsordning: `embedding_models`, annars `embedding_model`.
+
+        Kommaseparerad sträng → lista, trimmad, tomma element borttagna.
+        En tom lista betyder att den gamla enskilda modellen används.
+        """
+        self.ensure_one()
+        chain = [m.strip() for m in (self.embedding_models or '').split(',')
+                 if m.strip()]
+        if chain:
+            return chain
+        return [self.embedding_model] if self.embedding_model else []
+
+    # ── Breaker per modell (embedding-fallback D3) ──────────────────────
+    # Nyckel (provider_id, model): en modell kan vara slut medan en annan i
+    # samma kedja är ledig. Samma fönster som chat-breakern.
+
+    @classmethod
+    def _embedding_breaker_get(cls, provider_id, model):
+        return _EMBED_BREAKER.get((provider_id, model))
+
+    def _embedding_breaker_active(self, model):
+        """Är modellen bortkopplad just nu?"""
+        self.ensure_one()
+        until = self._embedding_breaker_get(self.id, model)
+        if not until:
+            return False
+        if until <= fields.Datetime.now():
+            _EMBED_BREAKER.pop((self.id, model), None)
+            return False
+        return True
+
+    def _embedding_breaker_trip(self, model, status_code=None, reason=''):
+        """Koppla bort EN modell under en avgränsad period."""
+        self.ensure_one()
+        until = fields.Datetime.now() + timedelta(
+            seconds=self.BREAKER_SECONDS)
+        _EMBED_BREAKER[(self.id, model)] = until
+        _logger.warning(
+            'Embedding rejection from %s (model=%s, HTTP %s%s) — the model is disconnected until %s.',
+            self.name, model, status_code or '?',
+            (' — %s' % reason) if reason else '', until)
+        return until
+
+    def _embedding_breaker_clear(self, model):
+        """Släpp modellen fri (anropet lyckades)."""
+        self.ensure_one()
+        _EMBED_BREAKER.pop((self.id, model), None)
+
+    # Statusar som betyder "den här modellen kan inte svara nu" — kedjan
+    # kopplar bort modellen (breaker) och går vidare till nästa. 400 är
+    # UTESLUTET: det är batchstorleken, inte modellen.
+    _EMBEDDING_REJECTION_STATUS = frozenset((402, 403, 404, 429))
+
+    @classmethod
+    def _embedding_rejection_status(cls, error):
+        """HTTP-statusen ur ett `_embedding_post`-fel, eller None.
+
+        `_embedding_post` kastar ValueError('HTTP 402: ...') för en
+        icke-permanent status och `_PermanentEmbeddingError` (samma text)
+        för en permanent. Statusen står i början av strängen.
+        """
+        m = re.match(r'HTTP (\d{3})', str(error))
+        return int(m.group(1)) if m else None
 
     def _effective_embedding_dim(self):
         """Dimension: providerns eget fält om satt, annars kolumnens."""
@@ -1272,7 +1350,12 @@ class AIProvider(models.Model):
     #
     # Transienta status (408, 429, 5xx) retryas fortfarande: de KAN lyckas
     # nasta gang.
-    PERMANENT_HTTP_STATUS = frozenset((400, 401, 403, 404, 405, 422))
+    #
+    # 402 ("planens kvot är slut") tillagd 2026-12-16: den är inte tillfällig
+    # för den här modellen under månaden — att retrya två gånger per anrop
+    # gav 11 105 st 402 på ett dygn. Kedjan går i stället vidare till nästa
+    # modell (embedding-fallback D5).
+    PERMANENT_HTTP_STATUS = frozenset((400, 401, 402, 403, 404, 405, 422))
 
     def _embedding_post(self, url, payload, headers, timeout=None):
         """Utför HTTP-anropet och returnera det tolkade svaret.
@@ -1489,23 +1572,43 @@ class AIProvider(models.Model):
                 'Embedding: provider %s has no base_url — cannot create vectors (semantic search does not run)', self.name)
             return None
 
-        model = self._effective_embedding_model(model)
+        models = [model] if model else self._embedding_model_chain()
+        if not models:
+            models = [self._effective_embedding_model()]
         dim = self._effective_embedding_dim()
-        try:
-            data = self._embedding_post(
-                url,
-                self._embedding_payload(
-                    model, str(input)[:8192], dim, input_type),
-                self._embedding_headers(),
-            )
-            vector = data['data'][0]['embedding']
-        except Exception as e:
-            _logger.warning(
-                'Embedding-fel (provider=%s, modell=%s): %s',
-                self.name, model, e)
-            return None
+        tried = []
+        for candidate in models:
+            if self._embedding_breaker_active(candidate):
+                tried.append('%s (breaker)' % candidate)
+                continue
+            tried.append(candidate)
+            try:
+                data = self._embedding_post(
+                    url,
+                    self._embedding_payload(
+                        candidate, str(input)[:8192], dim, input_type),
+                    self._embedding_headers(),
+                )
+                vector = data['data'][0]['embedding']
+            except Exception as e:
+                status = self._embedding_rejection_status(e)
+                if status in self._EMBEDDING_REJECTION_STATUS:
+                    self._embedding_breaker_trip(candidate, status)
+                _logger.warning(
+                    'Embedding-fel (provider=%s, modell=%s): %s',
+                    self.name, candidate, e)
+                continue
 
-        return self._validate_embedding(vector, model, dim)
+            vector = self._validate_embedding(vector, candidate, dim)
+            if vector:
+                self._embedding_breaker_clear(candidate)
+                return vector
+            # Fel dimension: vektorn avvisad — kedjan fortsätter (D4).
+
+        _logger.warning(
+            'Embedding: no model in the chain answered (provider=%s, tried=%s)',
+            self.name, ', '.join(tried))
+        return None
 
     def _get_embedding_batch(self, model=None, inputs=None, input_type=None):
         """Embedda flera texter → lista av råa float-listor (D2).
@@ -1534,31 +1637,57 @@ class AIProvider(models.Model):
                 'Embedding (batch): provider %s saknar base_url', self.name)
             return [None] * len(inputs)
 
-        model = self._effective_embedding_model(model)
+        models = [model] if model else self._embedding_model_chain()
+        if not models:
+            models = [self._effective_embedding_model()]
         dim = self._effective_embedding_dim()
         truncated = [str(t)[:8192] for t in inputs]
-        try:
-            data = self._embedding_post(
-                url,
-                self._embedding_payload(model, truncated, dim, input_type),
-                self._embedding_headers(),
-            )
-            # API:t returnerar {index, embedding} — sortera på index så att
-            # ordningen matchar anroparens lista (kontraktet: samma ordning).
-            rows = sorted(data.get('data', []),
-                          key=lambda d: d.get('index', 0))
-            if len(rows) != len(inputs):
+        tried = []
+        for candidate in models:
+            if self._embedding_breaker_active(candidate):
+                tried.append('%s (breaker)' % candidate)
+                continue
+            tried.append(candidate)
+            try:
+                data = self._embedding_post(
+                    url,
+                    self._embedding_payload(
+                        candidate, truncated, dim, input_type),
+                    self._embedding_headers(),
+                )
+                # API:t returnerar {index, embedding} — sortera på index så att
+                # ordningen matchar anroparens lista (kontraktet: samma ordning).
+                rows = sorted(data.get('data', []),
+                              key=lambda d: d.get('index', 0))
+                if len(rows) != len(inputs):
+                    _logger.warning(
+                        'Embedding (batch): got %s vectors for %s texts (provider=%s) — all rejected (empty rather than mismatched)',
+                        len(rows), len(inputs), self.name)
+                    return [None] * len(inputs)
+                vectors = [self._validate_embedding(r.get('embedding'),
+                                                    candidate, dim)
+                           for r in rows]
+            except Exception as e:
+                status = self._embedding_rejection_status(e)
+                # Bara 402/403/404/429 kopplar bort modellen. Ett 400 är
+                # batchstorleken ("too many tokens") och hanteras av
+                # `_okf_backfill_embed`-halvningen — modellen är frisk.
+                if status in self._EMBEDDING_REJECTION_STATUS:
+                    self._embedding_breaker_trip(candidate, status)
                 _logger.warning(
-                    'Embedding (batch): got %s vectors for %s texts (provider=%s) — all rejected (empty rather than mismatched)',
-                    len(rows), len(inputs), self.name)
-                return [None] * len(inputs)
-            return [self._validate_embedding(r.get('embedding'), model, dim)
-                    for r in rows]
-        except Exception as e:
-            _logger.warning(
-                'Embedding-fel (batch, provider=%s, modell=%s): %s',
-                self.name, model, e)
-            return [None] * len(inputs)
+                    'Embedding-fel (batch, provider=%s, modell=%s): %s',
+                    self.name, candidate, e)
+                continue
+
+            if any(vectors):
+                self._embedding_breaker_clear(candidate)
+                return vectors
+            # Fel dimension på alla rader: avvisad — kedjan fortsätter.
+
+        _logger.warning(
+            'Embedding (batch): no model in the chain answered '
+            '(provider=%s, tried=%s)', self.name, ', '.join(tried))
+        return [None] * len(inputs)
 
     def _validate_embedding(self, vector, model, dim):
         """Längdvalidering FÖRE INSERT (D3 / okf-recall krav 2).

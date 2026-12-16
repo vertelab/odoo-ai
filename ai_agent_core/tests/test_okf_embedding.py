@@ -12,6 +12,7 @@ databasen.
 """
 
 from contextlib import ExitStack as _ExitStack
+from datetime import timedelta
 from unittest.mock import patch
 
 from odoo.tests import common, tagged
@@ -677,3 +678,213 @@ class TestEmbeddingBackfill(common.TransactionCase):
         self.assertNotIn(1, sizes, 'aldrig per koncept när halvningen räcker')
         # Efter första lyckade 16 ska nästa chunk börja på 16, inte 64.
         self.assertEqual(sizes[-1], 16)
+
+
+@tagged('okf', 'post_install', '-at_install')
+class TestEmbeddingFallbackChain(common.TransactionCase):
+    """embedding-fallback: prioriterad lista, breaker per modell, 402 vidare.
+
+    Mätt 2026-12-16: mistral-embed svarade HTTP 402 (kvot slut) 11 105 gånger
+    på ett dygn och kön stod still — trots att två andra modeller gav exakt
+    1024 dimensioner och svarade 200.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Provider = cls.env['ai.provider']
+
+    def _provider(self, models=None, model=None):
+        vals = {
+            'name': 'Test-chain-provider',
+            'provider_type': 'bifrost',
+            'can_embed': True,
+            'api_key': 'test-key',
+            'base_url': 'http://test.invalid/v1',
+        }
+        if models is not None:
+            vals['embedding_models'] = models
+        if model is not None:
+            vals['embedding_model'] = model
+        provider = self.Provider.create(vals)
+        # Breaker-tabellen är processglobal — rensa den här raden så ett
+        # tidigare test inte påverkar.
+        from odoo.addons.ai_agent_core.models import ai_provider as mod
+        for key in [k for k in mod._EMBED_BREAKER if k[0] == provider.id]:
+            mod._EMBED_BREAKER.pop(key, None)
+        return provider
+
+    def _vec(self, dim=1024, value=0.1):
+        return [value] * dim
+
+    def _payload(self, vec):
+        return {"data": [{"index": 0, "embedding": vec}]}
+
+    def _post_side_effect(self, responses):
+        """`_embedding_post`-mock som svarar per modell i payloaden."""
+        def fake(url, payload, headers, timeout=None):
+            model = payload['model']
+            status = responses.get(model)
+            if status == 200:
+                return self._payload(self._vec())
+            raise ValueError('HTTP %s: nope' % status)
+        return fake
+
+    # ── 1.1–1.3: fältet och kedjan ──
+
+    def test_embedding_models_field_exists(self):
+        provider = self._provider(models='a,b')
+        self.assertEqual(provider.embedding_models, 'a,b')
+
+    def test_effective_model_reads_first_of_chain(self):
+        provider = self._provider(models='a,b', model='gammal')
+        self.assertEqual(provider._effective_embedding_model(), 'a')
+
+    def test_effective_model_falls_back_to_single_field(self):
+        provider = self._provider(model='gammal')
+        self.assertEqual(provider._effective_embedding_model(), 'gammal')
+
+    def test_chain_trims_and_drops_empty(self):
+        provider = self._provider(models='a, b ,,c')
+        self.assertEqual(provider._embedding_model_chain(), ['a', 'b', 'c'])
+
+    def test_chain_empty_uses_embedding_model(self):
+        provider = self._provider(model='mistral/mistral-embed')
+        self.assertEqual(provider._embedding_model_chain(),
+                         ['mistral/mistral-embed'])
+
+    # ── 2.1: _get_embedding prövar kedjan ──
+
+    def test_get_embedding_falls_through_402_to_next_model(self):
+        provider = self._provider(models='first,b')
+        calls = []
+        fake = self._post_side_effect({'first': 402, 'b': 200})
+
+        def spy(url, payload, headers, timeout=None):
+            calls.append(payload['model'])
+            return fake(url, payload, headers, timeout)
+
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=spy):
+            result = provider._get_embedding(input='hej')
+        self.assertEqual(result, self._vec())
+        self.assertEqual(calls, ['first', 'b'])
+
+    def test_get_embedding_first_model_answers_no_second_call(self):
+        provider = self._provider(models='first,b')
+        calls = []
+        fake = self._post_side_effect({'first': 200, 'b': 200})
+
+        def spy(url, payload, headers, timeout=None):
+            calls.append(payload['model'])
+            return fake(url, payload, headers, timeout)
+
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=spy):
+            result = provider._get_embedding(input='hej')
+        self.assertEqual(result, self._vec())
+        self.assertEqual(calls, ['first'])
+
+    # ── 2.2: batch — 400 är batchstorlek, inte modellen ──
+
+    def test_batch_400_does_not_trip_breaker(self):
+        provider = self._provider(models='a,b')
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=ValueError('HTTP 400: too many tokens')):
+            result = provider._get_embedding_batch(inputs=['x', 'y'])
+        self.assertEqual(result, [None, None])
+        self.assertFalse(provider._embedding_breaker_active('a'))
+        self.assertFalse(provider._embedding_breaker_active('b'))
+
+    def test_batch_402_trips_breaker_and_tries_next(self):
+        provider = self._provider(models='a,b')
+
+        def fake(url, payload, headers, timeout=None):
+            if payload['model'] == 'a':
+                raise ValueError('HTTP 402: quota')
+            return {"data": [{"index": 0, "embedding": self._vec()},
+                             {"index": 1, "embedding": self._vec()}]}
+
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=fake):
+            result = provider._get_embedding_batch(inputs=['x', 'y'])
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(result))
+        self.assertTrue(provider._embedding_breaker_active('a'))
+        self.assertFalse(provider._embedding_breaker_active('b'))
+
+    # ── 2.3: alla uttömda → None ──
+
+    def test_all_models_rejected_returns_none(self):
+        provider = self._provider(models='a,b')
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=ValueError('HTTP 402: quota')):
+            with self.assertLogs('odoo.addons.ai_agent_core.models.ai_provider',
+                                 level='WARNING') as logs:
+                result = provider._get_embedding(input='hej')
+        self.assertIsNone(result)
+        self.assertTrue(any('tried=a, b' in line for line in logs.output),
+                        logs.output)
+
+    # ── 3.1–3.2: breaker per modell ──
+
+    def test_breaker_trip_and_expiry(self):
+        provider = self._provider(models='a,b')
+        provider._embedding_breaker_trip('a', 402)
+        self.assertTrue(provider._embedding_breaker_active('a'))
+        from odoo import fields
+        from odoo.addons.ai_agent_core.models import ai_provider as mod
+        key = (provider.id, 'a')
+        mod._EMBED_BREAKER[key] = fields.Datetime.now() - timedelta(seconds=1)
+        self.assertFalse(provider._embedding_breaker_active('a'))
+
+    def test_breaker_skips_model_without_calling_it(self):
+        provider = self._provider(models='a,b')
+        provider._embedding_breaker_trip('a', 402)
+        calls = []
+        fake = self._post_side_effect({'a': 200, 'b': 200})
+
+        def spy(url, payload, headers, timeout=None):
+            calls.append(payload['model'])
+            return fake(url, payload, headers, timeout)
+
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=spy):
+            result = provider._get_embedding(input='hej')
+        self.assertEqual(result, self._vec())
+        self.assertEqual(calls, ['b'], 'a ska inte anropas under breaker')
+
+    # ── 4.1–4.2: 402 permanent, 429 retryas ──
+
+    def test_embedding_post_402_raises_without_retry(self):
+        provider = self._provider()
+        resp = mock_response(402, None, text='{"error":"quota"}')
+        with patch('requests.post', return_value=resp) as post, \
+                patch('time.sleep'):
+            with self.assertRaises(Exception):
+                provider._embedding_post(
+                    'http://test.invalid/v1/embeddings', {}, {})
+        self.assertEqual(post.call_count, 1)
+
+    # ── 5.1–5.2: dimensionen ──
+
+    def test_dimensions_sent_only_for_truncating_models(self):
+        provider = self._provider()
+        p3 = provider._embedding_payload('opencode-go3/text-embedding-3-small',
+                                         'x', 1024)
+        self.assertEqual(p3.get('dimensions'), 1024)
+        pm = provider._embedding_payload('mistral/mistral-embed', 'x', 1024)
+        self.assertNotIn('dimensions', pm)
+
+    def test_wrong_dimension_rejected_and_chain_continues(self):
+        provider = self._provider(models='a,b')
+
+        def fake(url, payload, headers, timeout=None):
+            if payload['model'] == 'a':
+                return self._payload(self._vec(1536))
+            return self._payload(self._vec(1024))
+
+        with patch.object(type(provider), '_embedding_post',
+                          side_effect=fake):
+            result = provider._get_embedding(input='hej')
+        self.assertEqual(len(result), 1024)
