@@ -889,3 +889,28 @@ class TestOkfCronCatchup(_OkfTestModel):
         Task.search([('technical_name', '=', 'ai_okf_catchup')]).unlink()
         # Ska inte kasta
         self.Mixin._okf_cron_catchup_deactivate()
+
+    def test_summarise_skips_context_injection(self):
+        """Sammanfattningen ska inte bygga injektionsprompten.
+
+        Mätt 2026-12-16: `_okf_summarize_with_coworker` anropar `run()` för
+        att sammanfatta ETT dokument — men varje `run()` byggde hela
+        injektionsprompten (`_extra_context` → `_build_injection_prompt` →
+        `_okf_search` med hela systemprompten som query: 6,5 s × 20 = 130 s
+        av 138 s). `context_injection=False` stänger av den vägen.
+        """
+        from unittest.mock import patch
+        coworker = self.env.ref('ai_agent_core.coworker_default_assistent')
+        seen = {}
+
+        def fake_run(self, prompt, **kwargs):
+            seen['context_injection'] = kwargs.get('context_injection')
+            seen['kwargs'] = kwargs
+            return 'kort sammanfattning'
+
+        with patch.object(type(coworker), 'run', fake_run):
+            result = self.Mixin._okf_summarize_with_coworker(
+                'en lång text ' * 100, 100)
+        self.assertEqual(result, 'kort sammanfattning')
+        self.assertIs(seen.get('context_injection'), False,
+                      'sammanfattningen ska hoppa över kontext-injektionen')

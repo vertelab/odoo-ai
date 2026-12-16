@@ -1001,7 +1001,12 @@ class AIOkfMixin(models.AbstractModel):
             '---\n%s' % (max_chars, text)
         )
         try:
-            result = coworker.sudo().run(prompt, session=session)
+            # `context_injection=False`: sammanfattningen ska sammanfatta
+            # ETT dokument — inte bygga hela injektionsprompten (L2+L3+L1).
+            # Mätt 2026-12-16: `_okf_search` med hela systemprompten som
+            # query tog 6,5 s, 20 gånger per LLM-anrop = 130 s av 138 s.
+            result = coworker.sudo().run(
+                prompt, session=session, context_injection=False)
         except Exception as e:  # noqa: BLE001 — felvägen är ett giltigt utfall
             _logger.warning(
                 'OKF: summarisation via the General Assistant failed for '

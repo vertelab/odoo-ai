@@ -5726,7 +5726,8 @@ class AICoworker(models.Model):
 
     def _build_loop(self, provider, tools, model, system_prompt, max_rounds=None,
                     session=None, init_type=None, web_ui_session=None,
-                    discuss_channel=None, discuss_bot_user=None):
+                    discuss_channel=None, discuss_bot_user=None,
+                    context_injection=None):
         """Build AgentLoop or loop based on orchestration mode.
 
         Supports: single, supervisor, buzz, linear, conference, automation.
@@ -5763,8 +5764,13 @@ class AICoworker(models.Model):
             self.supervisor_model_id.name
             if self.supervisor_model_id else model)
 
-        # Inject record context into system prompt
-        extra = self._extra_context() if self.context_injection_enabled else ''
+        # Inject record context into system prompt. `context_injection`
+        # (None = the field) lets a caller skip the injection for one run —
+        # the OKF summariser summarises one document and does not need the
+        # whole injection prompt (mätt 2026-12-16: 130 s of 138 s).
+        _inject = (self.context_injection_enabled
+                   if context_injection is None else context_injection)
+        extra = self._extra_context() if _inject else ''
         if extra:
             system_prompt = (system_prompt or '') + extra
 
@@ -8290,7 +8296,7 @@ class AICoworker(models.Model):
     def run(self, prompt, system_prompt=None, force_model=None,
             force_agent=None, session=None, history=None,
             interrupt_handler=None, channel=None, records=None,
-            record=None):
+            record=None, context_injection=None):
         """Run quest synchronously and return AI response text.
 
         Designed for bridge integrations (html_editor, mail, webhook, etc.)
@@ -8318,6 +8324,19 @@ class AICoworker(models.Model):
                      chat(); är annars None och källan hoppas över.
             records: Optional recordset — en markering (list-vy).
             record: Optional record — en enskild record (form-vy).
+            context_injection: Optional bool — styr om kontext-injektionen
+                     (`_extra_context` → `_build_injection_prompt` →
+                     `_okf_search`) byggs för den här körningen. None =
+                     coworkerns fält `context_injection_enabled` (default).
+                     False = hoppa över injektionen helt.
+
+                     VARFÖR (mätt 2026-12-16): OKF-sammanfattningen
+                     (`_okf_summarize_with_coworker`) anropar `run()` för
+                     att sammanfatta ETT dokument. Varje `run()` byggde
+                     hela injektionsprompten — och `_okf_search` med
+                     hela systemprompten som query tog 6,5 s, 20 gånger
+                     per LLM-anrop = 130 s av 138 s. Sammanfattningen
+                     behöver inte kontext-injektionen.
 
         Returns:
             str: AI response text (plain text, no markdown rendering)
@@ -8606,6 +8625,7 @@ class AICoworker(models.Model):
                     init_type=self._run_init_type(channel=channel),
                     discuss_channel=channel,
                     discuss_bot_user=self._run_discuss_bot_user(),
+                    context_injection=context_injection,
                 )
 
                 # PermissionEngine får användarens grupper (defense-in-depth):
