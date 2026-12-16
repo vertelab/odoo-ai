@@ -536,19 +536,33 @@ class GraphNodeDefinition(models.Model):
         under körningen har ett högre id och tas antingen i den här
         körningen eller i nästa — aldrig överhoppad.
 
+        ── Bara ändrade poster (graph-sync-cadence D2/D3) ─────────────────
+        FÖRE: `search_count([])` + keyset-paging över ALLA rader i varje
+        aktiv definition (18 296 poster), oavsett om en enda rad ändrats.
+        Varje körning läste allt igen — 527–738 s, 20 gånger i dygnet.
+
+        EFTER: domänen `write_date > last_sync` — en synk läser bara poster
+        som ändrats sedan förra körningen. `last_sync` sätts till körningens
+        STARTTID, inte sluttid: en rad som ändras under körningen har
+        write_date > start och tas i nästa körning i stället för att hoppas
+        över. Utan `last_sync` (första körningen) läses allt — som förut.
+
         ── Ärlig felrapportering ──────────────────────────────────────────
         Misslyckade records räknas och sätts i `last_error`. En trasig
         skrivväg får inte se ut som en tom men frisk graf.
         """
         self.ensure_one()
-        total = model.search_count([])
+        sync_started = fields.Datetime.now()
+        domain = [('write_date', '>', self.last_sync)] if self.last_sync else []
+        total = model.search_count(domain)
         synced = 0
         failed = 0
         first_error = None
         last_id = 0
         while True:
             batch = model.search(
-                [('id', '>', last_id)], order='id asc', limit=batch_size)
+                domain + [('id', '>', last_id)],
+                order='id asc', limit=batch_size)
             if not batch:
                 break
             last_id = batch[-1].id
@@ -614,7 +628,7 @@ class GraphNodeDefinition(models.Model):
                 first_error = msg
 
         self.write({
-            'last_sync': fields.Datetime.now(),
+            'last_sync': sync_started,
             'last_error': (
                 '%d/%d misslyckades: %s' % (failed, total, first_error)
                 if failed else False),
@@ -739,6 +753,90 @@ class GraphExecutor(models.Model):
     _name = 'graph.executor'
     _description = 'Graph Executor'
     _abstract = True
+
+    # ── GIN-index på grafens properties (graph-sync-cadence D0) ──────────
+    #
+    # Mätt 2026-12-16: `EXPLAIN MATCH (n:OdooPartner {id: 123}) RETURN n`
+    # gav `Seq Scan on "OdooPartner" — Filter: (properties @>
+    # '{"id": 123}'::agtype)`. `enable_seqscan = off` ändrade inte planen —
+    # det fanns inget index att välja. `pg_indexes` för `odoo_mind` hade
+    # bara `_ag_label_vertex_pkey` / `_ag_label_edge_pkey` (på id).
+    #
+    # Varje MATCH läste alltså hela tabellen (46 ms MailMessage, 99 ms
+    # OdooPartner) — 43 miljarder lästa rader på 18 000 noder. Sex batchar
+    # föll på `statement_timeout` och föll tillbaka på ett anrop per rad.
+    #
+    # AGE 1.6 har `gin_agtype_ops` med operatorn `@>` (verifierat i
+    # pg_amop) — och `MATCH (n {id: X})` är exakt `properties @> '{"id": X}'`.
+    # En GIN-index på `properties` gör svepet till en indexsökning.
+    #
+    # Indexet skapas här (idempotent, per label) i stället för i en
+    # migration: `_auto_init` körs vid varje modulinladdning, följer med när
+    # en ny definition aktiveras, och kan inte glömmas.
+    _GRAPH_SCHEMA = 'odoo_mind'
+
+    @api.model
+    def _auto_init(self):
+        res = super()._auto_init()
+        self._ensure_graph_indexes()
+        return res
+
+    @api.model
+    def _ensure_graph_indexes(self):
+        """Skapa GIN-index på grafens `properties` (idempotent).
+
+        En per aktiv `graph.node.definition` (label) som saknar ett, plus
+        `start_id`/`end_id` på kanttabellerna (kantsökning är också en
+        tabelläsning utan index).
+
+        Varje DDL ligger i en SAVEPOINT: en tabell som inte finns än (en
+        definition skapad men aldrig synkad) eller en roll utan rättighet
+        får inte förgifta transaktionen och stoppa hela modulinladdningen.
+        """
+        cr = self.env.cr
+        schema = self._GRAPH_SCHEMA
+
+        def _q(name):
+            return '"%s"' % name.replace('"', '""')
+
+        def _run(sql, label):
+            cr.execute('SAVEPOINT graph_index')
+            try:
+                cr.execute(sql)
+                cr.execute('RELEASE SAVEPOINT graph_index')
+                return True
+            except Exception as e:
+                cr.execute('ROLLBACK TO SAVEPOINT graph_index')
+                # DEBUG, inte WARNING: en definition kan finnas innan
+                # tabellen gör det (skapad men aldrig synkad). Det är
+                # normalt och ska inte se ut som ett fel i varje laddning.
+                _logger.debug(
+                    'graph index skipped for %s: %s', label, e)
+                return False
+
+        # 1. Nodtabeller: properties @> '{"id": X}' — en per label.
+        try:
+            cr.execute(
+                "SELECT DISTINCT graph_label FROM graph_node_definition")
+            labels = [r[0] for r in cr.fetchall() if r[0]]
+        except Exception:
+            labels = []
+        for label in labels:
+            idx = 'graph_%s_properties_gin' % re.sub(
+                r'[^a-z0-9_]', '_', label.lower())
+            _run(
+                'CREATE INDEX IF NOT EXISTS %s ON %s.%s '
+                'USING gin (properties ag_catalog.gin_agtype_ops)'
+                % (_q(idx), _q(schema), _q(label)), label)
+
+        # 2. Kanttabeller: start_id / end_id.
+        for table in ('SENT_BY', 'BELONGS_TO'):
+            for col in ('start_id', 'end_id'):
+                idx = 'graph_%s_%s_idx' % (table.lower(), col)
+                _run(
+                    'CREATE INDEX IF NOT EXISTS %s ON %s.%s (%s)'
+                    % (_q(idx), _q(schema), _q(table), _q(col)),
+                    '%s.%s' % (table, col))
 
     @api.model
     def _load_age_extension(self):

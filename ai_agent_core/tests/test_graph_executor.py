@@ -2,7 +2,9 @@
 """Tests for graph executor and read-only validation."""
 
 import json
+from datetime import timedelta
 
+from odoo import fields
 from odoo.tests.common import TransactionCase
 from odoo.exceptions import UserError
 
@@ -744,6 +746,73 @@ class TestGraphSyncBatching(TransactionCase):
                     and f[1] == '>' for f in d)
                 for d in domains),
             'pagingen ska använda id > last_id, inte offset')
+
+
+class TestGraphSyncIncremental(TransactionCase):
+    """Synken läser bara poster som ändrats (graph-sync-cadence 2.1-2.4).
+
+    FÖRE: `search_count([])` + keyset-paging över ALLA rader i varje aktiv
+    definition (18 296 poster), oavsett om en enda rad ändrats — 527-738 s
+    per körning, 20 gånger i dygnet.
+
+    EFTER: `write_date > last_sync` — en synk utan ändrade poster gör noll
+    Cypher-anrop och `last_sync` sätts till körningens starttid.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.Def = self.env['graph.node.definition']
+        self.Partner = self.env['res.partner']
+        self.executor = self.env['graph.executor']
+        self.defn = self.Def.create({
+            'model_id': self.env['ir.model']._get_id('res.partner'),
+            'graph_label': 'SyncIncrementalProbe',
+            'name_field': 'name',
+            'edge_definitions': '[]',
+        })
+
+    def test_second_run_without_changes_makes_no_cypher_calls(self):
+        """Två körningar utan ändringar: den andra gör 0 anrop (2.4)."""
+        from unittest.mock import patch
+        calls = []
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: calls.append(q)):
+            self.defn._sync_batch(self.Partner, batch_size=25)
+            first = len(calls)
+            calls.clear()
+            second = self.defn._sync_batch(self.Partner, batch_size=25)
+        self.assertGreater(first, 0, 'första körningen ska synka allt')
+        self.assertEqual(second, 0, 'andra körningen ska synka 0 poster')
+        self.assertEqual(len(calls), 0,
+                         'inga Cypher-anrop när ingen post ändrats')
+
+    def test_changed_record_is_synced_again(self):
+        """En post vars write_date > last_sync ingår i nästa synk."""
+        from unittest.mock import patch
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: None):
+            self.defn._sync_batch(self.Partner, batch_size=25)
+        # last_sync sätts till körningens starttid — backa den en sekund
+        # så en write_date i nuet hamnar efter.
+        self.defn.write({'last_sync': fields.Datetime.now() - timedelta(seconds=1)})
+        rec = self.Partner.create({'name': 'Graph Sync Changed Probe'})
+        calls = []
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: calls.append(q)):
+            synced = self.defn._sync_batch(self.Partner, batch_size=25)
+        self.assertEqual(synced, 1,
+                         'bara den ändrade posten ska synkas')
+        self.assertEqual(len(calls), 1, 'ett UNWIND-anrop för noden')
+
+    def test_last_sync_is_run_start(self):
+        """last_sync sätts till starttiden, inte sluttiden (D3)."""
+        from unittest.mock import patch
+        with patch.object(type(self.env['graph.executor']), 'cypher_write',
+                          side_effect=lambda q: None):
+            before = fields.Datetime.now()
+            self.defn._sync_batch(self.Partner, batch_size=25)
+        self.assertGreaterEqual(self.defn.last_sync, before)
+        self.assertLessEqual(self.defn.last_sync, fields.Datetime.now())
 
 
 class TestNodeCount(TransactionCase):

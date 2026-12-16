@@ -16,7 +16,17 @@
                  bli klar inom min-tickens 5-minutersfönster utan låg och
                  blockerade. En graf behöver inte synkas var 5:e minut;
                  en gång i timmen är gott nog. -->
-            <field name="cadence">hour</field>
+            <!-- 6 h (graph-sync-cadence 1.1, 2026-12-16): mätt tog synken
+                 1 116 858 ms (18,6 min) och överskred sin timeout (600 s).
+                 `cron.tick hour` svarade "another worker is already running"
+                 14 av 16 timmar — hela tim-kadensen (9 tasks) stod still.
+                 Grafen är ett sök-/relationslager, inte en transaktionslogg:
+                 fyra körningar per dygn i stället för tjugofyra.
+                 `cadence` är tom när intervallet sätts — cron.task använder
+                 ETT av dem, aldrig båda. -->
+            <field name="cadence" eval="False"/>
+            <field name="interval_number">6</field>
+            <field name="interval_type">hours</field>
             <field name="sequence">20</field>
             <field name="timeout_seconds">900</field>
             <field name="active" eval="True"/>
