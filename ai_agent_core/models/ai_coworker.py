@@ -5960,7 +5960,8 @@ class AICoworker(models.Model):
                 system_prompt + conf_suffix, max_rounds,
                 outcome_callback=outcome_cb,
                 checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
             return ConferenceLoop(
                 router_provider=provider, agents=specialists,
                 config=SupervisorConfig(router_model=supervisor_model),
@@ -5972,7 +5973,8 @@ class AICoworker(models.Model):
             provider, tools, model, system_prompt, max_rounds,
             outcome_callback=outcome_cb,
             checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
 
         # Skill-baserad supervisor är DEFAULT (change ai-orchestration-tidy-up
         # 6.1): koppla orchestration.supervisor automatiskt om den saknas.
@@ -6812,7 +6814,8 @@ class AICoworker(models.Model):
 
     def _build_specialists(self, provider, tools, model, system_prompt,
                            max_rounds=None, outcome_callback=None,
-                           checkpoint_callback=None, interrupt_handler=None):
+                           checkpoint_callback=None, interrupt_handler=None,
+                           context_injection=None):
         """Build list of SpecialistAgent from agent_ids.
 
         max_rounds: None → härleds från self.max_iterations (fallback 8), så
@@ -6853,13 +6856,19 @@ class AICoworker(models.Model):
             )
             # Per-agent-injektion (agent-memory-governance 3.6): specialisten
             # får bara de scopen kopplingens block/level tillåter.
-            try:
-                agent_inj = self._build_injection_prompt(
-                    user=self.env.user, agent=agent, prompt='')
-                if agent_inj:
-                    agent_system = (agent_system + '\n\n' + agent_inj).strip()
-            except Exception:
-                pass  # best-effort: tyst fallback — se etiketteringsregeln
+            # `context_injection=False` (OKF-sammanfattningen) hoppar över
+            # injektionen — den bygger hela L1-sökningen (mätt 2026-12-16:
+            # 6,5 s × 13 per LLM-anrop).
+            _inject = (self.context_injection_enabled
+                       if context_injection is None else context_injection)
+            if _inject:
+                try:
+                    agent_inj = self._build_injection_prompt(
+                        user=self.env.user, agent=agent, prompt='')
+                    if agent_inj:
+                        agent_system = (agent_system + '\n\n' + agent_inj).strip()
+                except Exception:
+                    pass  # best-effort: tyst fallback — se etiketteringsregeln
             specialists.append(SpecialistAgent(
                 name=agent.name,
                 description=agent.get_agent_name(),
