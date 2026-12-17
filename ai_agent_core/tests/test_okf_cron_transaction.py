@@ -142,3 +142,102 @@ class TestOkfCronTransaction(common.TransactionCase):
         self.assertTrue(
             mem.okf_indexed_at,
             'okf_indexed_at ska vara satt efter en lyckad indexering')
+
+    def test_a_committed_record_does_not_kill_the_round(self):
+        """En post som committar mitt i ska inte rulla tillbaka varvet.
+
+        `coworker.run()` committar via sin checkpoint-callback. En COMMIT
+        tar bort savepointen — `RELEASE SAVEPOINT` svarar "does not exist".
+        Med en vanlig `with cr.savepoint()` kastar det och posten ser ut
+        som misslyckad; `_okf_recover_transaction` rullar då tillbaka hela
+        varvet (mätt 2026-12-17: 50 crm.lead indexerades, document.page,493
+        kastade, allt rullades tillbaka, `remaining` stod still på 120).
+
+        `_okf_safe_savepoint()` fångar `InvalidSavepointSpecification` —
+        arbetet är redan durable.
+        """
+        mem = self._memory('Posten committar mitt i indexeringen.')
+
+        real_index = type(self.Mixin)._okf_index_record
+
+        def _index(self_, *a, **kw):
+            concepts = real_index(self_, *a, **kw)
+            # Simulera coworker.run()s checkpoint-commit: den tar bort alla
+            # savepoints i transaktionen men behåller det som skrivits.
+            if getattr(self.env.cr.commit, '__name__', '') != 'forbidden':
+                self.env.cr.commit()
+            return concepts
+
+        with patch.object(
+                type(self.Mixin), '_okf_index_record', _index):
+            outcome = self.Mixin._okf_cron_index_dirty(batch_size=5)
+
+        mem.invalidate_recordset()
+        self.assertFalse(
+            mem.okf_dirty,
+            'en post som committat mitt i ska vara indexerad — inte '
+            'rullad tillbaka')
+        self.assertTrue(
+            mem.okf_indexed_at,
+            'okf_indexed_at ska vara satt efter en lyckad indexering')
+        self.assertEqual(
+            outcome['result']['count'], 1,
+            'posten ska räknas som indexerad')
+
+    def test_a_raising_record_does_not_roll_back_the_round(self):
+        """En post som kastar får inte rulla tillbaka hela varvet.
+
+        Mätt 2026-12-17: `document.page,493` kastade, `_okf_recover_transaction`
+        gjorde `cr.rollback()` — och de 50 crm.lead som just indexerats
+        rullades tillbaka. Det är varför `remaining` stod still på 120.
+
+        `_okf_recover_transaction` ska bara rulla tillbaka när transaktionen
+        är DÖD (InFailedSqlTransaction) — inte när den lever.
+        """
+        good = self._memory('Den här posten ska indexeras och stanna.')
+        bad = self._memory('Den här posten kastar ett fel.')
+
+        real_index = type(self.Mixin)._okf_index_record
+
+        def _index(self_, *a, **kw):
+            if self_.id == bad.id and self_._name == bad._name:
+                raise RuntimeError('simulated indexing failure')
+            return real_index(self_, *a, **kw)
+
+        # I test är `cr.rollback` patchad till Odoo:s `forbidden` — så den
+        # gamla koden rullade inte heller (den gjorde ingenting). Därför
+        # asserterar vi att `_okf_transaction_alive` styr: en levande
+        # transaktion ska inte rullas tillbaka.
+        alive_calls = []
+        real_alive = type(self.Mixin)._okf_transaction_alive
+
+        def _traced_alive(self_):
+            result = real_alive(self_)
+            alive_calls.append(result)
+            return result
+
+        with patch.object(
+                type(self.Mixin), '_okf_index_record', _index), \
+                patch.object(type(self.Mixin), '_okf_transaction_alive',
+                             _traced_alive):
+            outcome = self.Mixin._okf_cron_index_dirty(batch_size=5)
+
+        self.assertTrue(
+            alive_calls,
+            '_okf_recover_transaction ska fråga om transaktionen lever '
+            'innan den rullar tillbaka')
+        good.invalidate_recordset()
+        bad.invalidate_recordset()
+        self.assertFalse(
+            good.okf_dirty,
+            'den lyckade posten ska vara indexerad — inte rullad tillbaka '
+            'av den kastande posten')
+        self.assertTrue(
+            good.okf_indexed_at,
+            'okf_indexed_at ska vara satt på den lyckade posten')
+        self.assertTrue(
+            bad.okf_dirty,
+            'den kastande posten förblir dirty')
+        self.assertEqual(
+            outcome['result']['count'], 1,
+            'en post indexerades trots att en annan kastade')

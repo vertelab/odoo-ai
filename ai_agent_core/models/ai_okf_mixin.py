@@ -2058,7 +2058,15 @@ class AIOkfMixin(models.AbstractModel):
                     # kastar rullas tillbaka UTAN att förgifta resten av
                     # varvet, och en post som committar mitt i lämnar
                     # ändå sitt arbete kvar (COMMIT:en är durable).
-                    with self.env.cr.savepoint():
+                    #
+                    # `_okf_safe_savepoint()`: en COMMIT inuti posten
+                    # (coworker.run()) tar bort savepointen — då svarar
+                    # `RELEASE SAVEPOINT` "does not exist" och kastar
+                    # `InvalidSavepointSpecification`. Det är inte ett fel:
+                    # arbetet är redan durable. En vanlig
+                    # `with cr.savepoint()` kastar och får hela posten att
+                    # se ut som misslyckad.
+                    with self._okf_safe_savepoint():
                         concepts = rec._okf_index_record(
                             max_chars=max_chars, session=session)
                 except Exception as e:  # noqa: BLE001
@@ -2125,6 +2133,49 @@ class AIOkfMixin(models.AbstractModel):
         }
 
     @api.model
+    def _okf_safe_savepoint(self):
+        """En savepoint som tål att posten committar mitt i.
+
+        `coworker.run()` (sammanfattningen) committar via sin checkpoint-
+        callback. En COMMIT tar bort alla savepoints i transaktionen — så
+        `with cr.savepoint()`:s `RELEASE SAVEPOINT` svarar "does not exist"
+        och kastar `InvalidSavepointSpecification`. Det felet är inte ett
+        fel: arbetet är redan durable (COMMIT:en committade det).
+
+        En vanlig `with cr.savepoint()` skulle kasta och få posten att se
+        ut som misslyckad — och `_okf_recover_transaction` skulle då rulla
+        tillbaka hela varvet.
+        """
+        from contextlib import contextmanager
+        import psycopg2.errors as _pg_errors
+
+        @contextmanager
+        def _cm():
+            sp = self.env.cr.savepoint()
+            try:
+                yield sp
+            except Exception:
+                # Posten kastade: rulla tillbaka till savepointen om den
+                # finns — annars har COMMIT:en redan tagit bort den och
+                # arbetet är durable.
+                try:
+                    if not sp.closed:
+                        sp.close(rollback=True)
+                except _pg_errors.InvalidSavepointSpecification:
+                    pass
+                raise
+            else:
+                try:
+                    if not sp.closed:
+                        sp.close(rollback=False)
+                except _pg_errors.InvalidSavepointSpecification:
+                    # Savepointen är borta: posten committade mitt i.
+                    # Arbetet är redan durable — inget att rulla tillbaka.
+                    pass
+
+        return _cm()
+
+    @api.model
     def _okf_recover_transaction(self, exc):
         """Få transaktionen ur `InFailedSqlTransaction` efter en post som kastat.
 
@@ -2142,16 +2193,24 @@ class AIOkfMixin(models.AbstractModel):
         anropas (TransactionCase äger transaktionen). Då gör vi ingenting:
         testet rullar ändå tillbaka.
         """
-        try:
-            self.env.cr.execute('SELECT 1')
+        # `cr.rollback()` rullar HELA varvet — inklusive de poster som redan
+        # indexerats och committats (coworker.run() committar via sin
+        # checkpoint-callback). Mätt 2026-12-17: 50 crm.lead indexerades,
+        # document.page,493 kastade, `cr.rollback()` rullade tillbaka allt
+        # och `remaining` stod still på 120.
+        #
+        # Men `cr.rollback()` är också enda vägen ur `InFailedSqlTransaction`
+        # — en `ROLLBACK TO SAVEPOINT` rensar inte det läget (PostgreSQL har
+        # redan kastat hela transaktionen). Så: rulla tillbaka BARA när
+        # transaktionen är död. Är den levande har posten committat mitt i
+        # (savepointen borta) och arbetet är redan durable.
+        if self._okf_transaction_alive():
             return
-        except Exception:  # noqa: BLE001 — varje fel betyder "inte användbar"
-            pass
-        _logger.warning(
-            'OKF cron: the transaction was aborted by %s — rolling back '
-            'before continuing', exc)
         if getattr(self.env.cr.rollback, '__name__', '') == 'forbidden':
             return
+        _logger.warning(
+            'OKF cron: the transaction is dead after %s — rolling back',
+            exc)
         try:
             self.env.cr.rollback()
             self.env.invalidate_all()
@@ -2159,6 +2218,22 @@ class AIOkfMixin(models.AbstractModel):
             _logger.error(
                 'OKF cron: could not roll back after a failed record — '
                 'the connection may be gone')
+
+    def _okf_transaction_alive(self):
+        """True när anslutningen är i en användbar transaktion.
+
+        `get_transaction_status()` är psycopg2:s eget svar på "lämnade det
+        sista statementet transaktionen i ett läge där COMMIT skulle lyckas".
+        Samma kontrakt som `cron_tick.cron_task._transaction_is_alive()`.
+        """
+        try:
+            from psycopg2.extensions import (
+                TRANSACTION_STATUS_ACTIVE, TRANSACTION_STATUS_INTRANS)
+            status = self.env.cr._cnx.get_transaction_status()
+        except Exception:  # noqa: BLE001 — kan inte läsas: anta levande
+            return True
+        return status in (TRANSACTION_STATUS_ACTIVE,
+                          TRANSACTION_STATUS_INTRANS)
 
     def _okf_run_tokens(self, session, started, ended=None):
         """Debiteringstokens som DEN HÄR körningen orsakade (D6/D7).
