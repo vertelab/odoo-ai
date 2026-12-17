@@ -251,23 +251,4 @@ else:
     <menuitem id="menu_workspace_suggest_areas" parent="menu_workspace_para"
               action="action_workspace_suggest_areas" sequence="99"
               name="Suggest Areas (AI)"/>
-
-    <!-- 8.7 Coworker-katalog (gap A1/A3): Hjälp/Assistant-sida -->
-    <record id="action_workspace_catalog" model="ir.actions.act_window">
-        <field name="name">Coworker-katalog</field>
-        <field name="res_model">ai.coworker</field>
-        <field name="view_mode">list,form</field>
-        <field name="search_view_id" ref="ai_coworker_search"/>
-        <field name="domain">[('active', '=', True)]</field>
-        <field name="help" type="html">
-            <p class="o_view_nocontent_smiling_face">
-                Här är dina AI-coworkers. Välj en för att se vad den gör och
-                hur du kan be den om hjälp (exempel-prompts per roll).
-            </p>
-        </field>
-    </record>
-
-    <menuitem id="menu_workspace_catalog" parent="menu_workspace_root"
-              action="action_workspace_catalog" sequence="70"
-              name="Coworker-katalog"/>
 </odoo>

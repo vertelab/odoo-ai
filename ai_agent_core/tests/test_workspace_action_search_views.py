@@ -23,7 +23,6 @@ WORKSPACE_ACTIONS = [
     'ai_agent_core.action_workspace_approvals',
     'ai_agent_core.action_workspace_search',
     'ai_agent_core.action_workspace_coworkers',
-    'ai_agent_core.action_workspace_catalog',
     'ai_agent_core.action_workspace_agenda_suggestions',
 ]
 

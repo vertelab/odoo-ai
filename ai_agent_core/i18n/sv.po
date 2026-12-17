@@ -3475,12 +3475,6 @@ msgid "Coworker Level"
 msgstr "Medarbetare Nivå"
 
 #. module: ai_agent_core
-#: model:ir.actions.act_window,name:ai_agent_core.action_workspace_catalog
-#: model:ir.ui.menu,name:ai_agent_core.menu_workspace_catalog
-msgid "Coworker-katalog"
-msgstr "Medarbetare-katalog"
-
-#. module: ai_agent_core
 #: model:ir.actions.act_window,name:ai_agent_core.action_workspace_coworkers
 #: model:ir.ui.menu,name:ai_agent_core.menu_workspace_coworkers
 msgid "Coworkers"
@@ -6056,15 +6050,6 @@ msgstr ""
 #: model:ir.model.fields,field_description:ai_agent_core.field_ai_coworker__hybrid_search
 msgid "Hybrid Search"
 msgstr "Hybrid Sök"
-
-#. module: ai_agent_core
-#: model_terms:ir.actions.act_window,help:ai_agent_core.action_workspace_catalog
-msgid ""
-"Här är dina AI-coworkers. Välj en för att se vad den gör och\n"
-"                hur du kan be den om hjälp (exempel-prompts per roll)."
-msgstr ""
-"Här är dina AI-coworkers. Välj en för att se vad den gör och\n"
-"                hur du kan be den om hjälp (exempel-prompts per roll)."
 
 #. module: ai_agent_core
 #: model:ir.model.fields.selection,name:ai_agent_core.selection__ai_agent__runtime__in_process
