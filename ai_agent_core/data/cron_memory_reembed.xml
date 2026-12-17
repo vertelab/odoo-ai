@@ -34,6 +34,11 @@
             <field name="interval_type">days</field>
             <field name="sequence">15</field>
             <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste säga
+                 varför (constraint på active + disabled_reason). Utan det
+                 här fältet faller modulladdningen på ParseError:
+                 'is switched off but has no reason given'. -->
+            <field name="disabled_reason">Retired legacy job: ai.memory is pensioned and the remaining legacy artefacts were re-embedded (cron.task.log: result_count = 0 in five consecutive runs, 2026-12-11 to 15). Missing vectors on the current model are filled by ai_okf_backfill_embeddings. Kept for manual runs only (cron-retire-dead-jobs).</field>
         </record>
     </data>
 </odoo>

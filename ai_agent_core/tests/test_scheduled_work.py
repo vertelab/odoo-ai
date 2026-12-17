@@ -476,7 +476,13 @@ class TestOnboardingHeartbeat(HeartbeatBase):
         waker = self.env['cron.task'].with_context(
             active_test=False).search([
             ('technical_name', '=', 'ai_heartbeat_dispatch')], limit=1)
-        waker.active = False
+        # `disabled_reason` krävs när `active` är False (cron_tick
+        # 18.0.2.6.0, T/51526) — annars kastar write() ValidationError.
+        waker.write({
+            'active': False,
+            'disabled_reason': 'Test: temporarily deactivated to prove the '
+                               'waker is re-activated, not duplicated.',
+        })
         Onboarding = self.env['ai.onboarding']
         result = Onboarding._ensure_heartbeat_waker()
         self.assertTrue(result.active)

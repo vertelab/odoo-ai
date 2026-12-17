@@ -17,6 +17,9 @@
             <field name="interval_type">days</field>
             <field name="sequence">5</field>
             <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste säga
+                 varför (constraint på active + disabled_reason). -->
+            <field name="disabled_reason">Legacy website indexer: writes concept_key 'website,&lt;id&gt;'. Replaced by ai_okf_index_dirty with the canonical key 'website.page,&lt;id&gt;' (okf_dirty; website_ai auto-installs).</field>
         </record>
     </data>
 </odoo>

@@ -26,6 +26,9 @@
             <field name="interval_type">days</field>
             <field name="sequence">1</field>
             <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste säga
+                 varför (constraint på active + disabled_reason). -->
+            <field name="disabled_reason">One-off migration that has already run: the method is idempotent but scans ai.company.memory + ai.personal.memory + ai.memory every night for zero new records (10-13 s per night). Kept for manual runs from the dashboard only (cron-retire-dead-jobs).</field>
         </record>
     </data>
 </odoo>

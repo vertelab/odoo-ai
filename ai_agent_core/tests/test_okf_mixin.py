@@ -797,7 +797,14 @@ class TestOkfCronCatchup(_OkfTestModel):
                 'interval_number': 1,
                 'interval_type': 'minutes',
             })
-        task.write({'active': active})
+        # `disabled_reason` krävs när `active` är False (cron_tick
+        # 18.0.2.6.0, T/51526) — annars kastar write() ValidationError.
+        task.write({
+            'active': active,
+            'disabled_reason': (
+                '' if active else
+                'Test: the catchup task is a tool, not a standing cron.'),
+        })
         return task
 
     def test_the_catchup_task_exists_and_calls_the_wrapper(self):

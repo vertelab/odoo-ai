@@ -26,6 +26,9 @@
                  körningen. Att lämna den aktiv vore att köra en migration
                  varje natt. -->
             <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste säga
+                 varför (constraint på active + disabled_reason). -->
+            <field name="disabled_reason">One-off backfill: the retention_end values it fills are set once and the method is idempotent, so it is switched off after the first run. Leaving it active would run a migration every night (memory-retention-enforcement 5.4).</field>
         </record>
         <record id="cron_task_cron_warn_retention" model="cron.task">
             <field name="name">OKF: Warn before retention expiry</field>
