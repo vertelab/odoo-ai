@@ -304,6 +304,7 @@ ai_agent_core/tests/test_company_memory.py
 ai_agent_core/tests/test_content_verification.py
 ai_agent_core/tests/test_context_limits_and_titles.py
 ai_agent_core/tests/test_core_domain_purity.py
+ai_agent_core/tests/test_coworker_agent_model.py
 ai_agent_core/tests/test_coworker_counters.py
 ai_agent_core/tests/test_coworker_dispatch_owner.py
 ai_agent_core/tests/test_coworker_identity_sync.py
