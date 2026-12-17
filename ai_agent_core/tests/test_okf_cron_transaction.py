@@ -241,3 +241,28 @@ class TestOkfCronTransaction(common.TransactionCase):
         self.assertEqual(
             outcome['result']['count'], 1,
             'en post indexerades trots att en annan kastade')
+
+
+    def test_a_committed_savepoint_does_not_raise(self):
+        """`_okf_safe_savepoint` fångar `InvalidSavepointSpecification`.
+
+        `coworker.run()` committar → savepointen är borta → `RELEASE
+        SAVEPOINT` kastar. Den safe savepointen ska svälja det — arbetet
+        är redan durable.
+        """
+        import psycopg2.errors as pg_errors
+
+        class _FakeSp:
+            name = 'x'
+            closed = False
+
+            def close(self, rollback=True):
+                raise pg_errors.InvalidSavepointSpecification(
+                    'savepoint "x" does not exist')
+
+        def _fake_savepoint(cr, *a, **kw):
+            return _FakeSp()
+
+        with patch.object(type(self.env.cr), 'savepoint', _fake_savepoint):
+            with self.Mixin._okf_safe_savepoint():
+                pass  # ska inte kasta
