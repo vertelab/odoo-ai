@@ -2151,7 +2151,13 @@ class AIOkfMixin(models.AbstractModel):
 
         @contextmanager
         def _cm():
-            sp = self.env.cr.savepoint()
+            # `flush=False`: `_FlushingSavepoint._close` kör `cr.flush()`
+            # FÖRE `RELEASE SAVEPOINT` (med `finally`). Kastar flush — eller
+            # om savepointen är borta — så körs `RELEASE` ändå och
+            # transaktionen blir DÖD (`InFailedSqlTransaction`), vilket
+            # inte går att fånga. Den vanliga `Savepoint` har ingen flush:
+            # bara ett `RELEASE` som kan kastas och fångas.
+            sp = self.env.cr.savepoint(flush=False)
             try:
                 yield sp
             except Exception:

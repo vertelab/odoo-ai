@@ -242,27 +242,24 @@ class TestOkfCronTransaction(common.TransactionCase):
             outcome['result']['count'], 1,
             'en post indexerades trots att en annan kastade')
 
+    def test_the_safe_savepoint_does_not_flush(self):
+        """`_okf_safe_savepoint` använder `cr.savepoint(flush=False)`.
 
-    def test_a_committed_savepoint_does_not_raise(self):
-        """`_okf_safe_savepoint` fångar `InvalidSavepointSpecification`.
-
-        `coworker.run()` committar → savepointen är borta → `RELEASE
-        SAVEPOINT` kastar. Den safe savepointen ska svälja det — arbetet
-        är redan durable.
+        `_FlushingSavepoint._close` kör `cr.flush()` FÖRE `RELEASE
+        SAVEPOINT` (i `finally`). Kastar flush — eller är savepointen borta
+        — så körs `RELEASE` ändå och transaktionen blir DÖD
+        (`InFailedSqlTransaction`), vilket inte går att fånga. Den vanliga
+        `Savepoint` har ingen flush.
         """
-        import psycopg2.errors as pg_errors
+        calls = []
+        real = type(self.env.cr).savepoint
 
-        class _FakeSp:
-            name = 'x'
-            closed = False
+        def _spy(cr, flush=True):
+            calls.append(flush)
+            return real(cr, flush=flush)
 
-            def close(self, rollback=True):
-                raise pg_errors.InvalidSavepointSpecification(
-                    'savepoint "x" does not exist')
-
-        def _fake_savepoint(cr, *a, **kw):
-            return _FakeSp()
-
-        with patch.object(type(self.env.cr), 'savepoint', _fake_savepoint):
+        with patch.object(type(self.env.cr), 'savepoint', _spy):
             with self.Mixin._okf_safe_savepoint():
-                pass  # ska inte kasta
+                pass
+
+        self.assertEqual(calls, [False])
