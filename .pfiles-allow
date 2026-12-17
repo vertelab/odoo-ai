@@ -30,7 +30,6 @@ ai_agent_context/tests/test_ai_agent_context.py
 ai_agent_context/views/ai_quest_session_views.xml
 ai_agent_context/views/ai_quest_views.xml
 ai_agent_context/views/res_config_settings_views.xml
-ai_agent_core/hooks.py
 ai_agent_core/bin/tests/test_pi_agent.py
 ai_agent_core/controllers/context_bridge.py
 ai_agent_core/controllers/html_editor_bridge.py
@@ -116,12 +115,13 @@ ai_agent_core/data/skill_odoo_core.xml
 ai_agent_core/data/skill_office_dokument.xml
 ai_agent_core/data/skill_push_notification.xml
 ai_agent_core/data/skill_sync_cron.xml
+ai_agent_core/data/templates/load_templates.xml
 ai_agent_core/data/tool_verification_contracts.xml
 ai_agent_core/data/vertel_skills.xml
 ai_agent_core/data/youtube_tools.xml
-ai_agent_core/data/templates/load_templates.xml
 ai_agent_core/demo/demo_data.xml
 ai_agent_core/fields/pg_vector.py
+ai_agent_core/hooks.py
 ai_agent_core/migrations/1.1/post-migrate.py
 ai_agent_core/migrations/1.10/post-migrate.py
 ai_agent_core/migrations/1.11/post-migrate.py
@@ -265,6 +265,9 @@ ai_agent_core/static/src/xml/ai_context_systray.xml
 ai_agent_core/static/src/xml/okf_global_search.xml
 ai_agent_core/tests/_config_param_guard.py
 ai_agent_core/tests/_test_users.py
+ai_agent_core/tests/perf/measure_channels.py
+ai_agent_core/tests/perf/measure_form_fields.py
+ai_agent_core/tests/perf/measure_turn_quality.py
 ai_agent_core/tests/test_actionable_errors.py
 ai_agent_core/tests/test_agent_identity.py
 ai_agent_core/tests/test_agent_model_resolution.py
@@ -414,9 +417,6 @@ ai_agent_core/tests/test_web_ui_context.py
 ai_agent_core/tests/test_webui_token_usage.py
 ai_agent_core/tests/test_workspace.py
 ai_agent_core/tests/test_write_verify.py
-ai_agent_core/tests/perf/measure_channels.py
-ai_agent_core/tests/perf/measure_form_fields.py
-ai_agent_core/tests/perf/measure_turn_quality.py
 ai_agent_core/views/ai_access_resolver_views.xml
 ai_agent_core/views/ai_actions.xml
 ai_agent_core/views/ai_agent_views.xml
@@ -475,7 +475,9 @@ ai_agent_core/views/workspace_para_views.xml
 ai_agent_core/wizards/ai_onboarding_wizard.py
 ai_agent_core/wizards/server_action_wizard.py
 ai_agent_core_academic/static/description/index.html
+ai_agent_core_academic/tests/test_academic_pipeline.py
 ai_agent_core_strategy/static/description/index.html
+ai_agent_core_strategy/tests/test_strategy_library.py
 ai_agent_hr/security/ir.model.access.csv
 ai_agent_hr/static/description/index.html
 ai_agent_mcp/data/fastapi_data.xml
@@ -501,6 +503,7 @@ ai_agent_trend/static/description/index.html
 ai_agent_zabbix/data/zabbix_data.xml
 ai_agent_zabbix/models/ai_zabbix.py
 ai_agent_zabbix/static/description/index.html
+ai_agent_zabbix/tests/test_zabbix_client.py
 ai_agent_zabbix/views/ai_zabbix_views.xml
 ai_core/data/demo_providers.xml
 ai_core/models/base_provider.py
@@ -531,13 +534,13 @@ ai_pi_mcp/models/mcp_session.py
 ai_pi_mcp/models/mcp_tool.py
 ai_pi_mcp/models/tools.py
 ai_pi_mcp/static/description/index.html
-gamification_ai/hooks.py
 gamification_ai/data/badge_rules.xml
+gamification_ai/hooks.py
 gamification_ai/models/ai_goal_bridge.py
 gamification_ai/static/description/index.html
-pi_mesh/hooks.py
 pi_mesh/controllers/mesh.py
 pi_mesh/data/pi_mesh_data.xml
+pi_mesh/hooks.py
 pi_mesh/migrations/18.0.1.1.0/post-migrate.py
 pi_mesh/migrations/18.0.1.2.0/post-migrate.py
 pi_mesh/migrations/18.0.1.3.0/post-migrate.py
