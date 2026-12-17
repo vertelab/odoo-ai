@@ -46,7 +46,9 @@ Referensimplementation för GEO i Odoo: modulen arc_open_business
         ],
     },
     'data': [
-        'security/ir.model.access.csv',
+        # Odoo 20 bytte form pa ir.model.access: filnamnet bestammer modellen
+        # (ir.access.csv) och perm_* ersatts av operation + domain.
+        'security/ir.access.csv',
         'data/seo_skills.xml',
         'data/seo_tools.xml',
         'data/seo_agent.xml',

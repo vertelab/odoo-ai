@@ -1,0 +1,2 @@
+id,name,model_id:id,group_id:id,operation,domain
+access_seo_audit_user,seo.audit.user,model_seo_audit,base.group_user,r,
