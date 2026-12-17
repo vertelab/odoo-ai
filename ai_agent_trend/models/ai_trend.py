@@ -2,8 +2,7 @@ from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
 from crawl4ai.extraction_strategy import JsonCssExtractionStrategy
 from googleapiclient.discovery import build
 from odoo import models, fields, api, _
-from odoo.addons.ai_agent_pgvector.fields.fields import PgVector
-from odoo.addons.ai_agent_pgvector.models.embedding_mixin import EmbeddingMixin
+from odoo.addons.ai_agent_core.fields.pg_vector import PgVector
 from odoo.exceptions import UserError, ValidationError
 from youtube_transcript_api import YouTubeTranscriptApi
 import asyncio
