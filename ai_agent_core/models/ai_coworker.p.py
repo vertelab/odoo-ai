@@ -5736,7 +5736,8 @@ class AICoworker(models.Model):
 
     def _build_loop(self, provider, tools, model, system_prompt, max_rounds=None,
                     session=None, init_type=None, web_ui_session=None,
-                    discuss_channel=None, discuss_bot_user=None):
+                    discuss_channel=None, discuss_bot_user=None,
+                    context_injection=None):
         """Build AgentLoop or loop based on orchestration mode.
 
         Supports: single, supervisor, buzz, linear, conference, automation.
@@ -5773,8 +5774,13 @@ class AICoworker(models.Model):
             self.supervisor_model_id.name
             if self.supervisor_model_id else model)
 
-        # Inject record context into system prompt
-        extra = self._extra_context() if self.context_injection_enabled else ''
+        # Inject record context into system prompt. `context_injection`
+        # (None = the field) lets a caller skip the injection for one run —
+        # the OKF summariser summarises one document and does not need the
+        # whole injection prompt (mätt 2026-12-16: 130 s of 138 s).
+        _inject = (self.context_injection_enabled
+                   if context_injection is None else context_injection)
+        extra = self._extra_context() if _inject else ''
         if extra:
             system_prompt = (system_prompt or '') + extra
 
@@ -5964,7 +5970,8 @@ class AICoworker(models.Model):
                 system_prompt + conf_suffix, max_rounds,
                 outcome_callback=outcome_cb,
                 checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
             return ConferenceLoop(
                 router_provider=provider, agents=specialists,
                 config=SupervisorConfig(router_model=supervisor_model),
@@ -5976,7 +5983,8 @@ class AICoworker(models.Model):
             provider, tools, model, system_prompt, max_rounds,
             outcome_callback=outcome_cb,
             checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
 
         # Skill-baserad supervisor är DEFAULT (change ai-orchestration-tidy-up
         # 6.1): koppla orchestration.supervisor automatiskt om den saknas.
@@ -6816,7 +6824,8 @@ class AICoworker(models.Model):
 
     def _build_specialists(self, provider, tools, model, system_prompt,
                            max_rounds=None, outcome_callback=None,
-                           checkpoint_callback=None, interrupt_handler=None):
+                           checkpoint_callback=None, interrupt_handler=None,
+                           context_injection=None):
         """Build list of SpecialistAgent from agent_ids.
 
         max_rounds: None → härleds från self.max_iterations (fallback 8), så
@@ -6857,13 +6866,19 @@ class AICoworker(models.Model):
             )
             # Per-agent-injektion (agent-memory-governance 3.6): specialisten
             # får bara de scopen kopplingens block/level tillåter.
-            try:
-                agent_inj = self._build_injection_prompt(
-                    user=self.env.user, agent=agent, prompt='')
-                if agent_inj:
-                    agent_system = (agent_system + '\n\n' + agent_inj).strip()
-            except Exception:
-                pass  # best-effort: tyst fallback — se etiketteringsregeln
+            # `context_injection=False` (OKF-sammanfattningen) hoppar över
+            # injektionen — den bygger hela L1-sökningen (mätt 2026-12-16:
+            # 6,5 s × 13 per LLM-anrop).
+            _inject = (self.context_injection_enabled
+                       if context_injection is None else context_injection)
+            if _inject:
+                try:
+                    agent_inj = self._build_injection_prompt(
+                        user=self.env.user, agent=agent, prompt='')
+                    if agent_inj:
+                        agent_system = (agent_system + '\n\n' + agent_inj).strip()
+                except Exception:
+                    pass  # best-effort: tyst fallback — se etiketteringsregeln
             specialists.append(SpecialistAgent(
                 name=agent.name,
                 description=agent.get_agent_name(),
@@ -8312,7 +8327,7 @@ class AICoworker(models.Model):
     def run(self, prompt, system_prompt=None, force_model=None,
             force_agent=None, session=None, history=None,
             interrupt_handler=None, channel=None, records=None,
-            record=None):
+            record=None, context_injection=None):
         """Run quest synchronously and return AI response text.
 
         Designed for bridge integrations (html_editor, mail, webhook, etc.)
@@ -8340,6 +8355,19 @@ class AICoworker(models.Model):
                      chat(); är annars None och källan hoppas över.
             records: Optional recordset — en markering (list-vy).
             record: Optional record — en enskild record (form-vy).
+            context_injection: Optional bool — styr om kontext-injektionen
+                     (`_extra_context` → `_build_injection_prompt` →
+                     `_okf_search`) byggs för den här körningen. None =
+                     coworkerns fält `context_injection_enabled` (default).
+                     False = hoppa över injektionen helt.
+
+                     VARFÖR (mätt 2026-12-16): OKF-sammanfattningen
+                     (`_okf_summarize_with_coworker`) anropar `run()` för
+                     att sammanfatta ETT dokument. Varje `run()` byggde
+                     hela injektionsprompten — och `_okf_search` med
+                     hela systemprompten som query tog 6,5 s, 20 gånger
+                     per LLM-anrop = 130 s av 138 s. Sammanfattningen
+                     behöver inte kontext-injektionen.
 
         Returns:
             str: AI response text (plain text, no markdown rendering)
@@ -8407,7 +8435,8 @@ class AICoworker(models.Model):
                         history=history,
                         interrupt_handler=interrupt_handler,
                         uid=self.env.uid,
-                        context=dict(self.env.context))
+                        context=dict(self.env.context),
+                        context_injection=context_injection)
                 except Exception as _e:  # noqa: BLE001
                     _nested_result['error'] = _e
 
@@ -8628,6 +8657,7 @@ class AICoworker(models.Model):
                     init_type=self._run_init_type(channel=channel),
                     discuss_channel=channel,
                     discuss_bot_user=self._run_discuss_bot_user(),
+                    context_injection=context_injection,
                 )
 
                 # PermissionEngine får användarens grupper (defense-in-depth):
@@ -11644,7 +11674,7 @@ def _run_learn_in_env(dbname, quest_id, session_id):
 def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
                          force_model=None, force_agent=None, session_id=None,
                          history=None, interrupt_handler=None, uid=None,
-                         context=None):
+                         context=None, context_injection=None):
     """Kör coworker.run() i en dedikerad tråd med egen DB-cursor/env.
 
     Nested-loop guard (2026-08-31): när run() anropas inifrån en redan
@@ -11665,4 +11695,5 @@ def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
         return coworker.run(
             prompt, system_prompt=system_prompt, force_model=force_model,
             force_agent=force_agent, session=session, history=history,
-            interrupt_handler=interrupt_handler)
+            interrupt_handler=interrupt_handler,
+            context_injection=context_injection)
