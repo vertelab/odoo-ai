@@ -9043,7 +9043,14 @@ class AICoworker(models.Model):
             import psycopg2
             for _attempt in range(3):
                 try:
-                    with self.env.cr.savepoint():
+                    # `flush=False`: `_FlushingSavepoint.__init__` kör
+                    # `cr.flush()` INNAN savepointen skapas — och där sker
+                    # serialiseringsfelet (`could not serialize access due
+                    # to concurrent update` på `ai_coworker`). Utan
+                    # savepoint är transaktionen DÖD och hela varvet kastas
+                    # (mätt 2026-12-17). Den vanliga `Savepoint` flushar
+                    # inte i `__init__`.
+                    with self.env.cr.savepoint(flush=False):
                         session.write({
                             'token_input': session.token_input + input_t,
                             'token_output': session.token_output + output_t,
@@ -9325,7 +9332,10 @@ class AICoworker(models.Model):
                 import psycopg2
                 for _attempt in range(3):
                     try:
-                        with self.env.cr.savepoint():
+                        # `flush=False`: se kommentaren vid tokenräkningen
+                        # ovan — `_FlushingSavepoint.__init__` flushar
+                        # innan savepointen finns.
+                        with self.env.cr.savepoint(flush=False):
                             session.token_input += input_t
                             session.token_output += output_t
                             # Utfallet härleds ur körningen (utfall-och-tokenmatning 2.4):
@@ -9355,7 +9365,11 @@ class AICoworker(models.Model):
                                 'skrivas efter 3 försök (serialisering) — '
                                 'svaret levereras ändå', self.name)
                             break
-                        self.env.cr.rollback()
+                        # `cr.rollback()` rullar tillbaka HELA transaktionen
+                        # — inte bara savepointen. I en OKF-cron-post som
+                        # äger varvet kastar det hela varvet (mätt
+                        # 2026-12-17). Savepointen är redan stängd av
+                        # `with cr.savepoint()` ovan.
 
                 import re
                 import markdown
