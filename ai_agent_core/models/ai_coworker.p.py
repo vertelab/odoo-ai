@@ -9377,7 +9377,11 @@ class AICoworker(models.Model):
                                 'skrivas efter 3 försök (serialisering) — '
                                 'svaret levereras ändå', self.name)
                             break
-                        self.env.cr.rollback()
+                        # `cr.rollback()` rullar tillbaka HELA transaktionen
+                        # — inte bara savepointen. I en OKF-cron-post som
+                        # äger varvet kastar det hela varvet (mätt
+                        # 2026-12-17). Savepointen är redan stängd av
+                        # `with cr.savepoint()` ovan.
 
                 import re
                 import markdown
