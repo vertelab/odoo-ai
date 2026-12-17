@@ -265,3 +265,23 @@ class TestOkfCronTransaction(common.TransactionCase):
             self.Mixin._okf_summarize_with_coworker('x' * 100, 50)
 
         self.assertIs(captured.get('commit_checkpoint'), False)
+
+    def test_the_dirty_search_ignores_active_test(self):
+        """Köns sökning använder `active_test=False`.
+
+        `search_count` filtrerar annars på `active=True` och en arkiverad
+        post med `okf_dirty` blir osynlig för kön för alltid (mätt
+        2026-12-17: 50 arkiverade crm.lead låg kvar som dirty medan
+        `remaining` visade 1).
+        """
+        seen = []
+        real = type(self.Personal).search
+
+        def _spy(model, domain, *a, **kw):
+            seen.append(model.env.context.get('active_test'))
+            return real(model, domain, *a, **kw)
+
+        with patch.object(type(self.Personal), 'search', _spy):
+            self.Mixin._okf_cron_index_dirty(batch_size=1)
+
+        self.assertIn(False, seen)

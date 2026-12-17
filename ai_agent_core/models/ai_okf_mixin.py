@@ -1651,7 +1651,7 @@ class AIOkfMixin(models.AbstractModel):
         hours = self._okf_stall_warn_hours()
         if hours <= 0:
             return
-        Model = self.env[model_name].sudo()
+        Model = self.env[model_name].sudo().with_context(active_test=False)
         oldest = Model.search(
             [('okf_dirty', '=', True)], order='write_date asc', limit=1)
         if not oldest or not oldest.write_date:
@@ -1667,7 +1667,8 @@ class AIOkfMixin(models.AbstractModel):
         if params.get_param(key, '') == today:
             return
         params.set_param(key, today)
-        remaining = Model.search_count([('okf_dirty', '=', True)])
+        remaining = Model.with_context(active_test=False).search_count(
+            [('okf_dirty', '=', True)])
         _logger.warning(
             'OKF standstill: %s has %d records left to index, the oldest '
             'is %.1f hours old (threshold %d h). No record has been indexed '
@@ -1728,7 +1729,8 @@ class AIOkfMixin(models.AbstractModel):
         for model_name in self._okf_indexable_models():
             if model_name not in self.env:
                 continue
-            model = self.env[model_name].sudo()
+            model = self.env[model_name].sudo().with_context(
+                active_test=False)
             dirty = model.search_count([('okf_dirty', '=', True)])
             oldest_age = None
             if dirty:
@@ -1973,8 +1975,13 @@ class AIOkfMixin(models.AbstractModel):
         queue_depth = 0
         by_model = {}
         for model_name in ordered:
-            dirty_count = self.env[model_name].sudo().search_count(
-                [('okf_dirty', '=', True)])
+            # `active_test=False`: en arkiverad post med `okf_dirty` ska
+            # fortfarande indexeras. `search_count` filtrerar annars på
+            # `active=True` och posten blir osynlig för kön för alltid
+            # (mätt 2026-12-17: 50 arkiverade crm.lead låg kvar som dirty
+            # medan `remaining` visade 1).
+            dirty_count = self.env[model_name].sudo().with_context(
+                active_test=False).search_count([('okf_dirty', '=', True)])
             queue_depth += dirty_count
             by_model[model_name] = dirty_count
         cap = self._okf_adaptive_cap(batch_size, queue_depth)
@@ -2043,7 +2050,9 @@ class AIOkfMixin(models.AbstractModel):
                 # det totala antalet, inte ett tak som får svälta en
                 # prioriterad modell.
                 remaining = max(remaining, priority_share.get(model_name, 1))
-            Model = self.env[model_name].sudo()
+            # `active_test=False`: se kommentaren vid `queue_depth` ovan.
+            Model = self.env[model_name].sudo().with_context(
+                active_test=False)
             dirty = Model.search(
                 [('okf_dirty', '=', True)], limit=remaining,
                 order='write_date asc')
