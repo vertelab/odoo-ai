@@ -23,7 +23,8 @@
     'license': 'AGPL-3', 
     'contributor': '',
     'depends': [
-        'ai_agent_pgvector',
+        'ai_agent_core',
+        'ai_agent',
     ],
     'data': [
         'security/ir.model.access.csv',
