@@ -8,6 +8,12 @@ from odoo import SUPERUSER_ID
 
 _logger = logging.getLogger(__name__)
 
+#: Senast injicerade skills per coworker-id (session-line-dimensions 3.4).
+#: `_build_pi_instruction` fyller den, anroparen läser den direkt efter och
+#: skriver listan på assistentraden. En dict och inte ett returvärde: varje
+#: befintlig anropare förväntar en sträng, och en tuple hade brutit dem.
+_INJECTED_SKILLS = {}
+
 
 def _quest_is_accessible(quest, user):
     """Check if a user can access a quest via the web chat.
@@ -5720,7 +5726,8 @@ class AICoworker(models.Model):
 
     def _build_loop(self, provider, tools, model, system_prompt, max_rounds=None,
                     session=None, init_type=None, web_ui_session=None,
-                    discuss_channel=None, discuss_bot_user=None):
+                    discuss_channel=None, discuss_bot_user=None,
+                    context_injection=None):
         """Build AgentLoop or loop based on orchestration mode.
 
         Supports: single, supervisor, buzz, linear, conference, automation.
@@ -5757,8 +5764,13 @@ class AICoworker(models.Model):
             self.supervisor_model_id.name
             if self.supervisor_model_id else model)
 
-        # Inject record context into system prompt
-        extra = self._extra_context() if self.context_injection_enabled else ''
+        # Inject record context into system prompt. `context_injection`
+        # (None = the field) lets a caller skip the injection for one run —
+        # the OKF summariser summarises one document and does not need the
+        # whole injection prompt (mätt 2026-12-16: 130 s of 138 s).
+        _inject = (self.context_injection_enabled
+                   if context_injection is None else context_injection)
+        extra = self._extra_context() if _inject else ''
         if extra:
             system_prompt = (system_prompt or '') + extra
 
@@ -5779,7 +5791,14 @@ class AICoworker(models.Model):
         # Bifrost-sessionskorrelation (bifrost-session-lankning): byggs EN gång
         # och läggs på varje AgentConfig nedan. Providern cachas per modell, så
         # identiteten måste följa anropet — inte klienten.
-        bifrost_headers = self._bifrost_session_headers()
+        #
+        # OBS (CR 2026-12-03): sessionen MÅSTE skickas in explicit. Metodens
+        # context-fallback (`_ai_context_id`) sätts bara av kanalvägen
+        # (core/channels.py), så cron, server action och web_ui gick ut utan
+        # x-bf-session-id — gatewayens logs.session_id var tom för SAMTLIGA
+        # 53 818 Odoo-anrop 2026-12-03, och därmed kopplades aldrig
+        # bifrost.request.log.session_ref_id (0 av 533 685 rader).
+        bifrost_headers = self._bifrost_session_headers(session)
 
         # Utfalls-callbacken binds till sessionen (utfall-och-tokenmatning 3.6):
         # alla åtta körvägar går genom _build_loop, så en rad täcker dem alla.
@@ -5941,7 +5960,8 @@ class AICoworker(models.Model):
                 system_prompt + conf_suffix, max_rounds,
                 outcome_callback=outcome_cb,
                 checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
             return ConferenceLoop(
                 router_provider=provider, agents=specialists,
                 config=SupervisorConfig(router_model=supervisor_model),
@@ -5953,7 +5973,8 @@ class AICoworker(models.Model):
             provider, tools, model, system_prompt, max_rounds,
             outcome_callback=outcome_cb,
             checkpoint_callback=checkpoint_cb,
-                interrupt_handler=interrupt_handler)
+                interrupt_handler=interrupt_handler,
+                context_injection=context_injection)
 
         # Skill-baserad supervisor är DEFAULT (change ai-orchestration-tidy-up
         # 6.1): koppla orchestration.supervisor automatiskt om den saknas.
@@ -6126,22 +6147,40 @@ class AICoworker(models.Model):
         except Exception:
             return 'unknown channel'
 
-    def _build_pi_instruction(self, session=None):
+    def _build_pi_instruction(self, session=None, prompt=''):
         """Bygg system_prompt_add för externa klienter (openai_api-vägen).
 
         Kombinerar:
         1. Statisk instruktion från init_type.pi_instruction (överst)
         2. Coworkerns tillgängliga verktyg (tool_ids → namn + beskrivning)
-        3. Coworkerns skills (skill_ids → namn + trigger)
+        3. Skill-KATALOGEN (vilka som finns)
+        3b. Skill-INJEKTIONEN (vilka som faktiskt laddas för denna prompt)
         4. Session-kontext (kostnadskontext-status) om session ges
 
         Returnerar markdown-sträng (eller '' om inget). Tyst no-op vid fel.
         Gäller ENBART init-typen openai_api — andra init-typer orkestrerar
         som förut.
+
+        ── Varför `prompt` (session-line-dimensions 3.4) ────────────────
+        `_pi_skills_to_load()` rankade prompten mot skillsens
+        trigger_keywords och returnerade topp-3 — men hade INGEN anropare,
+        så listan kastades aldrig (den byggdes aldrig). Katalogen nedan
+        lovade dessutom "skills aktiveras automatiskt när användarens
+        meddelande matchar deras trigger-nyckelord", vilket bara
+        `/skill-namn` uppfyllde.
+
+        Nu rankas prompten, de matchande skillsen injiceras som
+        instruktioner, och listan sparas på assistentraden — så
+        `skill_ids` säger vad som FAKTISKT laddades, inte vad som fanns.
+
+        Anroparen får listan via `self._last_injected_skill_ids` (sätts här,
+        läses direkt efter). Ett returvärde som tuple hade brutit varje
+        befintlig anropare som förväntar en sträng.
         """
         try:
             self.ensure_one()
             parts = []
+            _INJECTED_SKILLS[self.id] = []
 
             # 1. Statisk instruktion från openai_api-init-typen
             oai = self.init_type_ids.filtered(
@@ -6174,6 +6213,32 @@ class AICoworker(models.Model):
                     '(Load via /skill:name if pi has them locally, otherwise '
                     'follow the instructions in the answers.)\n'
                     + '\n'.join(skill_lines))
+
+            # 3b. Skill-INJEKTION (session-line-dimensions 3.4): de skills
+            #     som prompten faktiskt matchar, med sin recipe_text.
+            #     Katalogen ovan säger VILKA som finns; det här säger vilka
+            #     som gäller för just den här frågan — och listan sparas på
+            #     raden så `skill_ids` blir sann.
+            injected = []
+            if prompt:
+                names = self._pi_skills_to_load(prompt_text=prompt)
+                if names:
+                    by_name = {s.name: s for s in skills}
+                    blocks = []
+                    for name in names:
+                        skill = by_name.get(name)
+                        if not skill:
+                            continue
+                        injected.append(skill.id)
+                        recipe = (skill.recipe_text or '').strip()
+                        if recipe:
+                            blocks.append(
+                                f'### {skill.name}\n{recipe}')
+                    if blocks:
+                        parts.append(
+                            '## Skills loaded for this request\n'
+                            + '\n\n'.join(blocks))
+            _INJECTED_SKILLS[self.id] = injected
 
             # 4. Session-kontext
             if session:
@@ -6240,11 +6305,17 @@ class AICoworker(models.Model):
                     if t.strip()
                 ]
                 hits = [t for t in triggers if t in ptext] if ptext else []
-                # Poäng: antal träffar, sedan prioritet, sedan namn (stabilt)
-                scored.append((len(hits), s.priority or 0, s.name, s.name))
-            # Skills med träffar först (fallande), sedan prioritet, sedan namn
-            scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
-            matched = [name for hits, _prio, name, _n in scored if hits > 0]
+                # Poäng: antal träffar, sedan namn (stabilt).
+                #
+                # `s.priority` fanns här fram till 2026-12-11 och kastade
+                # AttributeError — fältet finns inte på ai.skill. Felet
+                # svaldes av `except` nedan, så metoden returnerade alltid
+                # [] och hade därför ingen anropare. Det var orsaken till
+                # att skill-attribuering aldrig kunde bli sann.
+                scored.append((len(hits), s.name))
+            # Skills med träffar först (fallande), sedan namn (stabilitet)
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            matched = [name for hits, name in scored if hits > 0]
             if matched:
                 return matched[:limit]
             # Ingen trigger-träff: behåll gamla beteendet (första pi-kompatibla)
@@ -6743,7 +6814,8 @@ class AICoworker(models.Model):
 
     def _build_specialists(self, provider, tools, model, system_prompt,
                            max_rounds=None, outcome_callback=None,
-                           checkpoint_callback=None, interrupt_handler=None):
+                           checkpoint_callback=None, interrupt_handler=None,
+                           context_injection=None):
         """Build list of SpecialistAgent from agent_ids.
 
         max_rounds: None → härleds från self.max_iterations (fallback 8), så
@@ -6784,13 +6856,19 @@ class AICoworker(models.Model):
             )
             # Per-agent-injektion (agent-memory-governance 3.6): specialisten
             # får bara de scopen kopplingens block/level tillåter.
-            try:
-                agent_inj = self._build_injection_prompt(
-                    user=self.env.user, agent=agent, prompt='')
-                if agent_inj:
-                    agent_system = (agent_system + '\n\n' + agent_inj).strip()
-            except Exception:
-                pass  # best-effort: tyst fallback — se etiketteringsregeln
+            # `context_injection=False` (OKF-sammanfattningen) hoppar över
+            # injektionen — den bygger hela L1-sökningen (mätt 2026-12-16:
+            # 6,5 s × 13 per LLM-anrop).
+            _inject = (self.context_injection_enabled
+                       if context_injection is None else context_injection)
+            if _inject:
+                try:
+                    agent_inj = self._build_injection_prompt(
+                        user=self.env.user, agent=agent, prompt='')
+                    if agent_inj:
+                        agent_system = (agent_system + '\n\n' + agent_inj).strip()
+                except Exception:
+                    pass  # best-effort: tyst fallback — se etiketteringsregeln
             specialists.append(SpecialistAgent(
                 name=agent.name,
                 description=agent.get_agent_name(),
@@ -8227,7 +8305,7 @@ class AICoworker(models.Model):
     def run(self, prompt, system_prompt=None, force_model=None,
             force_agent=None, session=None, history=None,
             interrupt_handler=None, channel=None, records=None,
-            record=None):
+            record=None, context_injection=None):
         """Run quest synchronously and return AI response text.
 
         Designed for bridge integrations (html_editor, mail, webhook, etc.)
@@ -8255,6 +8333,19 @@ class AICoworker(models.Model):
                      chat(); är annars None och källan hoppas över.
             records: Optional recordset — en markering (list-vy).
             record: Optional record — en enskild record (form-vy).
+            context_injection: Optional bool — styr om kontext-injektionen
+                     (`_extra_context` → `_build_injection_prompt` →
+                     `_okf_search`) byggs för den här körningen. None =
+                     coworkerns fält `context_injection_enabled` (default).
+                     False = hoppa över injektionen helt.
+
+                     VARFÖR (mätt 2026-12-16): OKF-sammanfattningen
+                     (`_okf_summarize_with_coworker`) anropar `run()` för
+                     att sammanfatta ETT dokument. Varje `run()` byggde
+                     hela injektionsprompten — och `_okf_search` med
+                     hela systemprompten som query tog 6,5 s, 20 gånger
+                     per LLM-anrop = 130 s av 138 s. Sammanfattningen
+                     behöver inte kontext-injektionen.
 
         Returns:
             str: AI response text (plain text, no markdown rendering)
@@ -8322,7 +8413,8 @@ class AICoworker(models.Model):
                         history=history,
                         interrupt_handler=interrupt_handler,
                         uid=self.env.uid,
-                        context=dict(self.env.context))
+                        context=dict(self.env.context),
+                        context_injection=context_injection)
                 except Exception as _e:  # noqa: BLE001
                     _nested_result['error'] = _e
 
@@ -8429,15 +8521,38 @@ class AICoworker(models.Model):
                 _chosen = _always + _matched if _matched else list(skill_recs)
                 # Räkna användning — billig direkt-UPDATE så att write_date
                 # inte churnar på varje körning (use_count är ren statistik).
-                try:
-                    _ids = tuple(s.id for s in _chosen)
-                    if _ids:
-                        self.env.cr.execute(
-                            'UPDATE ai_skill SET use_count = '
-                            'COALESCE(use_count, 0) + 1 WHERE id IN %s',
-                            (_ids,))
-                except Exception:
-                    _logger.warning('use_count increment failed', exc_info=True)
+                #
+                # SAVEPOINT (2026-11-24): samma skill-id:n bumpas av varje
+                # worker parallellt. Utan savepoint aborterade en förlorad
+                # låskollision ("could not serialize access due to concurrent
+                # update" / "lock timeout") HELA transaktionen — och då föll
+                # varje efterföljande query med "current transaction is
+                # aborted", inklusive sessionens persist och verktygssvaret.
+                # 133 sådana fel i loggen 2026-11-24.
+                #
+                # Savepointen rullar tillbaka ENDAST detta inkrement. Ren
+                # statistik får aldrig kosta ett helt AI-svar. Mönstret är
+                # detsamma som token-ackumuleringen längre ned i filen.
+                import psycopg2 as _psycopg2
+                _ids = tuple(s.id for s in _chosen)
+                if _ids:
+                    for _attempt in range(3):
+                        try:
+                            with self.env.cr.savepoint():
+                                self.env.cr.execute(
+                                    'UPDATE ai_skill SET use_count = '
+                                    'COALESCE(use_count, 0) + 1 '
+                                    'WHERE id IN %s',
+                                    (_ids,))
+                            break
+                        except (_psycopg2.errors.TransactionRollbackError,
+                                _psycopg2.errors.LockNotAvailable,
+                                _psycopg2.OperationalError):
+                            if _attempt >= 2:
+                                _logger.warning(
+                                    'use_count increment failed after 3 '
+                                    'attempts (skills %s) — statistic only, '
+                                    'continuing', _ids)
                 _logger.info('skill-select (run): %d/%d skills (%s)',
                              len(_chosen), len(skill_recs),
                              ','.join(s.name or '?' for s in _chosen)[:200])
@@ -8520,6 +8635,7 @@ class AICoworker(models.Model):
                     init_type=self._run_init_type(channel=channel),
                     discuss_channel=channel,
                     discuss_bot_user=self._run_discuss_bot_user(),
+                    context_injection=context_injection,
                 )
 
                 # PermissionEngine får användarens grupper (defense-in-depth):
@@ -8780,14 +8896,11 @@ class AICoworker(models.Model):
             try:
                 if 'ai.coworker.error' in self.env:
                     from odoo.addons.ai_agent_core.core.loop import (
-                        tool_history_triples)
+                        tool_history_triples, is_tool_error)
                     err_model = self.env['ai.coworker.error']
                     for t_name, t_preview, _t_call_id in tool_history_triples(
                             getattr(loop_obj, 'tool_history', None)):
-                        low = (t_preview or '').strip().lower()
-                        if low.startswith(('error:', 'search error:',
-                                           'fetch error:', 'no results found',
-                                           'nats ')):
+                        if is_tool_error(t_preview):
                             etype = ('search_error'
                                      if t_name == 'odoo_web_search'
                                      else 'tool_error')
@@ -8856,7 +8969,12 @@ class AICoworker(models.Model):
                             'token_input': _in,
                             'token_output': _out,
                             'model_real': _model,
-                            'skill_id': agent.skill_ids[:1].id if agent.skill_ids else False,
+                            # session-line-dimensions 3.3: skill_id →
+                            # skill_ids (M2M). Den här raden är en
+                            # per-agent-tokenrad, inte en tur som injicerade
+                            # skills — agentens EGNA skills är det närmaste
+                            # sanna värdet, och det är flera möjliga.
+                            'skill_ids': [(6, 0, agent.skill_ids.ids)],
                             # Spårbarhet, inte budget (utfall-och-tokenmatning
                             # 5.4): tokens ingår redan i den aggregerade
                             # session-totalen — raden får aldrig räknas igen.
@@ -10511,6 +10629,44 @@ class AICoworker(models.Model):
             'context': {'create': False},
         }
 
+    # ── Kaizen (kaizen-report-visibility 6.2) ──────────────────────────
+    # Antal veckorapporter för medarbetaren. Icke-lagrad av samma skäl som
+    # okf_concept_count: rapporten skapas av en cron och en lagrad räknare
+    # hade krävt invalidering över modellgränsen.
+    kaizen_report_count = fields.Integer(
+        'Kaizen', compute='_compute_kaizen_report_count',
+        help='Number of weekly kaizen reports for this coworker.')
+
+    @api.depends()
+    def _compute_kaizen_report_count(self):
+        Report = self.env['ai.kaizen.report']
+        for r in self:
+            r.kaizen_report_count = Report.search_count(
+                [('coworker_id', '=', r.id)])
+
+    def action_open_kaizen_reports(self):
+        """Öppna medarbetarens kaizen-rapporter (kaizen-report-visibility 6.1).
+
+        Samma mönster som `action_open_promotion_candidates`: ett explicit
+        id-filter i stället för ett domänuttryck. Här finns ingen beräkning
+        bakom — men ett id-filter gör att knappen och listan garanterat visar
+        samma mängd, och ett tomt filter ger en tom lista (rätt svar för en
+        medarbetare som ännu inte har någon rapport) i stället för ett fel.
+        """
+        self.ensure_one()
+        reports = self.env['ai.kaizen.report'].search([
+            ('coworker_id', '=', self.id),
+        ])
+        return {
+            'name': _('Kaizen: %(name)s', name=self.name),
+            'type': 'ir.actions.act_window',
+            'res_model': 'ai.kaizen.report',
+            'view_mode': 'list,form',
+            'views': [[False, 'list'], [False, 'form']],
+            'domain': [('id', 'in', reports.ids)],
+            'context': {'create': False},
+        }
+
     @api.model
     def _cron_run_evals(self):
         """cron.task entry point: kör veckans eval-fall per medarbetare.
@@ -11262,6 +11418,11 @@ class AICoworkerMonthlySummary(models.Model):
         
         Called at month rollover. Aggregates session_line data for the
         specified month (default: previous month).
+
+        Returns the contract shape (cron-task-result-ai D5/D6): one object
+        row per created summary and `count` = summaries created. A run that
+        created nothing returns `count = 0` — a completed run, not an
+        absence of measurement.
         """
         from datetime import date, timedelta
         if not month:
@@ -11275,7 +11436,7 @@ class AICoworkerMonthlySummary(models.Model):
         month_end = f'{year}-{int(m)+1}-01' if int(m) < 12 else f'{int(year)+1}-01-01'
 
         quests = self.env['ai.coworker'].search([('status', '=', 'active')])
-        created = 0
+        objects = []
         for quest in quests:
             # Check if summary already exists
             existing = self.search([
@@ -11315,7 +11476,7 @@ class AICoworkerMonthlySummary(models.Model):
             total_out = sum(l.token_output for l in lines)
             sessions = len(set(l.session_id.id for l in lines))
 
-            self.create({
+            summary = self.create({
                 'coworker_id': quest.id,
                 'month': month,
                 'total_sys_tokens': total_sys,
@@ -11326,11 +11487,20 @@ class AICoworkerMonthlySummary(models.Model):
                 'monthly_cap_mtokens': quest.monthly_cap_mtokens,
                 'budget_exhausted': quest.budget_exhausted,
             })
-            created += 1
+            objects.append({
+                'model': 'ai.coworker.monthly_summary', 'id': summary.id,
+                'role': 'created',
+            })
 
+        created = len(objects)
         _logger.info('Monthly summaries generated for %s: %d quests', month, created)
-        return created
-
+        return {
+            'result': {
+                'count': created,
+                'summary': '%d summaries for %s' % (created, month),
+            },
+            'objects': objects,
+        }
 
 class AICoworkerAgent(models.Model):
     _name = 'ai.coworker.agent'
@@ -11482,7 +11652,7 @@ def _run_learn_in_env(dbname, quest_id, session_id):
 def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
                          force_model=None, force_agent=None, session_id=None,
                          history=None, interrupt_handler=None, uid=None,
-                         context=None):
+                         context=None, context_injection=None):
     """Kör coworker.run() i en dedikerad tråd med egen DB-cursor/env.
 
     Nested-loop guard (2026-08-31): när run() anropas inifrån en redan
@@ -11503,4 +11673,5 @@ def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
         return coworker.run(
             prompt, system_prompt=system_prompt, force_model=force_model,
             force_agent=force_agent, session=session, history=history,
-            interrupt_handler=interrupt_handler)
+            interrupt_handler=interrupt_handler,
+            context_injection=context_injection)
