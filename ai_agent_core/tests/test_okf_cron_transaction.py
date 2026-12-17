@@ -242,24 +242,26 @@ class TestOkfCronTransaction(common.TransactionCase):
             outcome['result']['count'], 1,
             'en post indexerades trots att en annan kastade')
 
-    def test_the_safe_savepoint_does_not_flush(self):
-        """`_okf_safe_savepoint` använder `cr.savepoint(flush=False)`.
+    def test_the_summariser_does_not_commit(self):
+        """Sammanfattningsvägen skickar `commit_checkpoint=False`.
 
-        `_FlushingSavepoint._close` kör `cr.flush()` FÖRE `RELEASE
-        SAVEPOINT` (i `finally`). Kastar flush — eller är savepointen borta
-        — så körs `RELEASE` ändå och transaktionen blir DÖD
-        (`InFailedSqlTransaction`), vilket inte går att fånga. Den vanliga
-        `Savepoint` har ingen flush.
+        `coworker.run()` committar vid varje checkpoint. En COMMIT tar bort
+        ALLA savepoints — inklusive cron-postens egen — och nästa
+        `RELEASE SAVEPOINT` gör transaktionen DÖD (mätt 2026-12-17).
         """
-        calls = []
-        real = type(self.env.cr).savepoint
+        captured = {}
 
-        def _spy(cr, flush=True):
-            calls.append(flush)
-            return real(cr, flush=flush)
+        class _FakeCoworker:
+            def sudo(self):
+                return self
 
-        with patch.object(type(self.env.cr), 'savepoint', _spy):
-            with self.Mixin._okf_safe_savepoint():
-                pass
+            def run(self, prompt, session=None, context_injection=None,
+                    commit_checkpoint=None):
+                captured['commit_checkpoint'] = commit_checkpoint
+                return 'summary'
 
-        self.assertEqual(calls, [False])
+        with patch.object(type(self.env['ai.coworker']), 'run',
+                          _FakeCoworker.run):
+            self.Mixin._okf_summarize_with_coworker('x' * 100, 50)
+
+        self.assertIs(captured.get('commit_checkpoint'), False)

@@ -1005,8 +1005,16 @@ class AIOkfMixin(models.AbstractModel):
             # ETT dokument — inte bygga hela injektionsprompten (L2+L3+L1).
             # Mätt 2026-12-16: `_okf_search` med hela systemprompten som
             # query tog 6,5 s, 20 gånger per LLM-anrop = 130 s av 138 s.
+            # `commit_checkpoint=False`: `coworker.run()` committar vid
+            # varje checkpoint. En COMMIT tar bort ALLA savepoints i
+            # transaktionen — inklusive cron-postens egen. Nästa
+            # `RELEASE SAVEPOINT` svarar "does not exist" och gör
+            # transaktionen DÖD (`InFailedSqlTransaction`), vilket inte
+            # går att fånga; hela varvet rullas tillbaka (mätt
+            # 2026-12-17: `remaining` stod still på 157 i timmar).
             result = coworker.sudo().run(
-                prompt, session=session, context_injection=False)
+                prompt, session=session, context_injection=False,
+                commit_checkpoint=False)
         except Exception as e:  # noqa: BLE001 — felvägen är ett giltigt utfall
             _logger.warning(
                 'OKF: summarisation via the General Assistant failed for '
