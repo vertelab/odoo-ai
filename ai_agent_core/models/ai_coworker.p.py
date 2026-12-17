@@ -9082,6 +9082,15 @@ class AICoworker(models.Model):
                         self.total_output_tokens += output_t
                         self.total_sys_tokens += int(
                             (input_t + output_t) * sys_mult)
+                        # FLUSHA INUTI SAVEPOINTEN. Annars ligger
+                        # ORM-skrivningen kvar som pending och flushas av
+                        # cron_tick:s `cr.flush()` vid slutet — UTANFÖR
+                        # savepointen. Där krockar den med en annan worker
+                        # (samma `ai_coworker`-rad) och kastar
+                        # serialiseringsfel → transaktionen är DÖD → hela
+                        # varvet rullas tillbaka (mätt 2026-12-17:
+                        # `remaining` stod still på 157 i timmar).
+                        self.env.cr.flush()
                     break
                 except psycopg2.errors.TransactionRollbackError:
                     if _attempt >= 2:
@@ -9379,6 +9388,9 @@ class AICoworker(models.Model):
                             self.total_output_tokens += output_t
                             self.total_sys_tokens += int(
                                 (input_t + output_t) * sys_mult)
+                            # Flusha inuti savepointen — se kommentaren
+                            # vid tokenräkningen ovan.
+                            self.env.cr.flush()
                         break
                     except psycopg2.errors.TransactionRollbackError:
                         if _attempt >= 2:
