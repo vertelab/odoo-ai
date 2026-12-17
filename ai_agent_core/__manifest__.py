@@ -3,7 +3,7 @@
 {
     'name': 'AI: Agent Core',
     # Version = <Odoo series> + module version. Bump the module version in ALL branches.
-    'version': '2.0.105',
+    'version': '2.0.129',
     'summary': 'AI Agent Core — Org-stomme, heartbeat, onboarding, task-system',
     'category': 'AI Orchestration',
     'description': """
@@ -78,6 +78,7 @@
         'data/cron_okf_retention.xml',
         'data/cron_memory_reembed.xml',
         'data/cron_company_memory_indexers.xml',
+        'data/cron_company_identity.xml',
         'data/okf_migrate_legacy.xml',
         'data/skill_odoo_core.xml',
         # push-notification (4.2): ligger efter builtin_tools_seed.xml
@@ -182,6 +183,10 @@
         'views/menu.xml',
         'data/cron_eval.xml',
         'views/ai_eval_views.xml',
+        # kaizen-report-visibility: rapporten har funnits sedan
+        # kaizen-eval-learning-loop men aldrig haft en yta. Läggs sist så
+        # menu_ai_configuration (menu.xml) finns när menyn refererar den.
+        'views/ai_kaizen_views.xml',
     ],
     'assets': {
         'web.assets_backend': [

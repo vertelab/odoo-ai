@@ -422,6 +422,34 @@ def _powerbox_composer_coworker(env, model):
     return coworker
 
 
+# ── API-nyckel-validering (delad) ──────────────────────────────────
+# Flyttad hit ur AIOpenAIAPI: AIStreamController.interrupt_respond
+# anropade self._check_api_key(), som inte finns på den klassen →
+# AttributeError på VARJE godkännande via /ai/interrupt/respond.
+# Fixad i källan 2026-12-07 (stream.py genereras härifrån).
+def _check_api_key_request():
+    """Validera API-nyckel ur Authorization-header (Bearer)."""
+    """Validate API key from Authorization header using Odoo's built-in
+    res.users.apikeys. Maps the key to a user and sets request.uid
+    so the AI runs with that user's permissions.
+    """
+    auth = request.httprequest.headers.get('Authorization', '')
+    if not auth.startswith('Bearer '):
+        return None
+    key = auth[7:]
+
+    try:
+        user_id = request.env['res.users.apikeys'].sudo()._check_credentials(
+            scope='rpc', key=key)
+        if user_id:
+            request.update_env(user=user_id)
+            return request.env.user
+    except Exception:
+        pass  # best-effort: tyst fallback — se etiketteringsregeln
+
+    return None
+
+
 class AIStreamController(http.Controller):
     """Server-Sent Events endpoint for streaming AI responses."""
 
@@ -1828,7 +1856,7 @@ class AIStreamController(http.Controller):
             )
 
         def generate():
-            handler = _get_webui_handler(session_uuid)
+            handler = _handler_for_uuid(session_uuid)
             if not handler:
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
@@ -1878,7 +1906,7 @@ class AIStreamController(http.Controller):
         if not session_uuid or not response:
             return {"error": "Missing session_uuid or response"}
 
-        handler = _get_webui_handler(session_uuid)
+        handler = _handler_for_uuid(session_uuid)
         if not handler:
             return {"error": "No pending interrupt for this session"}
 
@@ -1892,13 +1920,20 @@ class AIStreamController(http.Controller):
         # `/ai/v1/tools/run` kräver. `ask`-svaret (en sträng) lämnas orört —
         # det är web-UI:ts egen kanal och har sin egen auth-modell.
         if isinstance(response, dict) and response.get('request_id'):
-            if not self._check_api_key():
+            if not _check_api_key_request():
                 return {"error": "Unauthorized"}
             request_id = str(response['request_id'])
             approved = response.get('approved') is True
             reason = str(response.get('reason') or '')
-            if not handler.answer_approval(request_id, approved, reason):
-                return {"error": "No pending approval with that request_id"}
+            # Avtrycket (hitl-hard-stop-pi-channel D3): klienten ekar
+            # tillbaka begärans `args_digest`. Stämmer det inte avvisas
+            # svaret och begäran ligger kvar — ett godkännande får inte
+            # flyttas till ett anrop med andra argument.
+            digest = response.get('args_digest')
+            if not handler.answer_approval(
+                    request_id, approved, reason, args_digest=digest):
+                return {"error": "No pending approval with that request_id "
+                                 "and args_digest"}
             return {"status": "ok", "request_id": request_id,
                     "approved": approved}
 
@@ -2831,7 +2866,8 @@ def _approval_handler_for(sess):
 def _register_approval(handler, tool_name, args, decision, tool=None):
     """Registrera en väntande begäran. Returnerar ApprovalRequest."""
     import uuid as _uuid
-    from odoo.addons.ai_agent_core.core.interrupt import ApprovalRequest
+    from odoo.addons.ai_agent_core.core.interrupt import (
+        ApprovalRequest, args_digest)
     req = ApprovalRequest(
         request_id=str(_uuid.uuid4()),
         tool_name=tool_name,
@@ -2840,20 +2876,45 @@ def _register_approval(handler, tool_name, args, decision, tool=None):
         # `Decision` bär ingen riskklass — härled den ur verktyget.
         risk_class=str(getattr(tool, 'risk_level', '') or ''),
         reason=str(getattr(decision, 'reason', '') or ''),
+        # Avtryck av argumenten (hitl-hard-stop-pi-channel D3): binder
+        # godkännandet till exakt det anrop människan såg, utan att värdena
+        # lagras. Beräknas på de REDAN normaliserade argumenten.
+        args_digest=args_digest(args),
     )
     handler.register_approval(req)
     return req
 
 
 async def _wait_for_approval(handler, request_id, timeout=None):
-    """Vänta på svar. None = ingen svar inom tidsgränsen."""
+    """Vänta på svar. None = ingen svar inom tidsgränsen.
+
+    Svaret kan komma till en ANNAN worker än den som väntar (Odoo kör med
+    flera processer och `/ai/interrupt/respond` landar där klienten råkar
+    träffa). Därför läses beslutet också ur DB-posten (`take_db_decision`) —
+    den väntande processen kan inte se det i sitt eget minne.
+    """
     timeout = APPROVAL_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + timeout
+    poll = 0
     while time.monotonic() < deadline:
         answer = handler.take_approval_response(request_id)
         if answer is not None:
             return answer
+        # DB-läsningen öppnar en egen cursor per gång — läs var 5:e varv
+        # (1 s), inte 5 gånger i sekunden.
+        if poll % 5 == 0:
+            try:
+                decided = handler.take_db_decision(request_id)
+            except Exception:  # noqa: BLE001 — DB-läsning får aldrig fälla väntan
+                decided = None
+            if decided is not None:
+                return decided
+        poll += 1
         await asyncio.sleep(0.2)
+    try:
+        handler.expire_approval(request_id)
+    except Exception:  # noqa: BLE001
+        pass
     return None
 
 
@@ -2889,6 +2950,28 @@ def _register_specialist_tools(tools, specialists):
 
 def _get_webui_handler(session_uuid: str):
     return _webui_handlers.get(session_uuid)
+
+def _handler_for_uuid(session_uuid: str):
+    """Hämta handlern — skapa den om den inte finns i DENNA worker.
+
+    VARFÖR (HITL-B, 2026-12-07): `_webui_handlers` är in-process. Med 8
+    workers registrerar `/ai/v1/tools/run` begäran i worker A medan
+    `/ai/interrupt/poll` landar i worker B. B hade ingen handler alls och
+    svarade `done` direkt — anropet timade ut trots att ärendet fanns i
+    databasen. Handlern är numera bara ett tunt skal över DB, så den kan
+    skapas på begäran utan att något går förlorat.
+    """
+    handler = _get_webui_handler(session_uuid)
+    if handler is not None:
+        return handler
+    from odoo.addons.ai_agent_core.core.interrupt import WebUIInterruptHandler
+    try:
+        handler = WebUIInterruptHandler(session_uuid, env=request.env)
+    except Exception:  # noqa: BLE001 — poll ska aldrig krascha på detta
+        return None
+    _register_webui_handler(session_uuid, handler)
+    return handler
+
 
 def _register_webui_handler(session_uuid: str, handler):
     _webui_handlers[session_uuid] = handler
@@ -3372,12 +3455,30 @@ def _turn_reasoning(state):
     return ''.join(state.get('thinking_text') or [])
 
 
+def _sole_agent_id(env, session_id):
+    """Agentens id när coworkern har exakt en aktiv agent, annars None.
+
+    Attribueringen får aldrig gissa (session-line-dimensions D4): en
+    coworker med flera agenter vet inte vilken som svarade om ingen
+    delegering skedde. `None` → fältet lämnas tomt.
+    """
+    try:
+        session = env['ai.coworker.session'].sudo().browse(int(session_id))
+        if not session.exists():
+            return None
+        agents = session.coworker_id.agent_ids.mapped('agent_id').filtered(
+            lambda a: a.active)
+        return agents.id if len(agents) == 1 else None
+    except Exception:
+        return None
+
+
 def _persist_stream_answer(env, session_id, answer, reasoning='',
                            finish_reason='', error='', token_input=0,
                            token_output=0, model_real='', cached_tokens=0,
                            rounds=0, round_inputs=None,
                            source_urls='', debug_info='', tool_calls='',
-                           timing=None):
+                           timing=None, agent_id=None):
     """Persistera turens avslutande assistantsvar server-side.
 
     Servern är garanten (web-ui-stream-turn-persistens 2.1): klienten kan
@@ -3471,6 +3572,13 @@ def _persist_stream_answer(env, session_id, answer, reasoning='',
             'debug_info': (debug_info or '').strip() or False,
             'tool_calls': (tool_calls or '').strip() or False,
         }
+        # Attribuering (session-line-dimensions 2.1/2.2): agenten fylls
+        # när den är KÄND — vid delegering, eller när coworkern har exakt
+        # en aktiv agent. Okänd lämnas tom; att defaulta till "första
+        # agenten" hade gjort fältet till en position i en lista som ser
+        # ut som data.
+        if agent_id:
+            line_vals['agent_id'] = int(agent_id)
         # Tidsmåtten (kanalprestanda D3): bara när en dict gavs. `timing=None`
         # lämnar fälten på sina default (0) — samma beteende som före
         # ändringen, så alla befintliga anropsplatser är oförändrade.
@@ -3622,6 +3730,11 @@ def _finalize_stream_turn(dbname, uid, context, session_id, full_response,
                     tool_calls=_tool_calls_json(state.get('loop_obj')),
                     model_real=state.get('model_real', '') or '',
                     cached_tokens=state.get('cached_tokens', 0) or 0,
+                    # Attribuering (session-line-dimensions 2.2): agenten
+                    # är känd bara när coworkern har EXAKT en aktiv agent.
+                    # Två agenter utan delegering = okänt, och då lämnas
+                    # fältet tomt (specen: gissa aldrig).
+                    agent_id=_sole_agent_id(_env, session_id),
                     # Tidsmåtten (kanalprestanda 2.3). `_stream()` sätter
                     # state['timing'] när den är klar; kopplar klienten ner
                     # före det räknas måtten här ur den delade
@@ -4301,25 +4414,8 @@ class AIOpenAIAPI(http.Controller):
     """
 
     def _check_api_key(self):
-        """Validate API key from Authorization header using Odoo's built-in
-        res.users.apikeys. Maps the key to a user and sets request.uid
-        so the AI runs with that user's permissions.
-        """
-        auth = request.httprequest.headers.get('Authorization', '')
-        if not auth.startswith('Bearer '):
-            return None
-        key = auth[7:]
-
-        try:
-            user_id = request.env['res.users.apikeys'].sudo()._check_credentials(
-                scope='rpc', key=key)
-            if user_id:
-                request.update_env(user=user_id)
-                return request.env.user
-        except Exception:
-            pass  # best-effort: tyst fallback — se etiketteringsregeln
-
-        return None
+        """Tunn delegat — logiken ligger i _check_api_key_request()."""
+        return _check_api_key_request()
 
     @http.route('/ai/v1/models', type='http', auth='public',
                 methods=['GET'], csrf=False, sitemap=False)
@@ -5277,7 +5373,8 @@ class AIOpenAIAPI(http.Controller):
         import asyncio
         from odoo.addons.ai_agent_core.core.provider import (
             ProviderFactory, get_default_provider, Message, Role,
-            normalize_role_name, resolve_coworker_or_default)
+            bifrost_session_headers, normalize_role_name,
+            resolve_coworker_or_default)
 
         tools = tools or []
         # Turn-trace från klienten (session-observability). None = ingen
@@ -5697,6 +5794,12 @@ class AIOpenAIAPI(http.Controller):
                         system_prompt=system_prompt,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        # Sessionskorrelation (T/12802): Pi-proxyn skickade
+                        # tidigare inga x-bf-*-headers, så gateway-loggen
+                        # saknade session-id och kostnaden gick inte att
+                        # knyta till sessionen.
+                        extra_headers=bifrost_session_headers(
+                            _sess.gateway_session_id, provider),
                     ))
                 finally:
                     # Stäng providerns httpx-klient innan loopen stängs.
@@ -5715,11 +5818,22 @@ class AIOpenAIAPI(http.Controller):
                 tool_history = [
                     (tc.name, json.dumps(tc.arguments)[:200])
                     for tc in (response.tool_calls or [])]
-                _persist_session(
-                    tool_env, _sess, response_text,
+                # Savepoint + retry (2026-12-12): den här vägen anropade
+                # `_persist_session` DIREKT, utan det skydd `/ai/stream`
+                # har. Två samtidiga /ai/v1/chat/completions-anrop mot
+                # samma session gav därför
+                #
+                #   ERROR: could not serialize access due to concurrent
+                #   update   (UPDATE ai_coworker_session ... token_input)
+                #
+                # Mätt 2026-12-12 07:39: 3 gånger i rad på session 31466 —
+                # tokenräknaren tappades. Nu samma väg som /ai/stream.
+                _persist_session_with_retry(
+                    tool_env.cr, tool_env, _sess, response_text,
                     getattr(response, 'input_tokens', 0),
                     getattr(response, 'output_tokens', 0),
-                    model_ref, tool_history, messages=messages)
+                    model_ref, tool_history, messages,
+                    _persist_session)
                 # Sessionsnamn (session-title steg B): döp sessionen till EN
                 # mening i bakgrunden. Steg A (första prompten) har redan
                 # gett ett namn — detta uppgraderar det när konversationen
@@ -5822,7 +5936,13 @@ class AIOpenAIAPI(http.Controller):
                     max_tokens, _model_budget)
                 max_tokens = _model_budget
 
+            # Sessionskorrelation för stream-vägen (T/12802). Sätts i
+            # generate() från sessionen och läses av _stream() — alltså en
+            # closure-variabel, precis som _dsml.
+            _bifrost_headers = None
+
             def generate():
+                nonlocal _bifrost_headers
                 full_response = []
                 aggregated_tool_calls = []  # (index, {id,name,arguments}) buffrar
                 tool_call_delta_buf = {}   # index → {'id','name','arguments','partial_idx'}
@@ -5887,6 +6007,8 @@ class AIOpenAIAPI(http.Controller):
                         # sessionen från den NYA transaktionen (annars skriver
                         # persist-vägen på en död cache).
                         _sess_id = _sess.id
+                        _bifrost_headers = bifrost_session_headers(
+                            _sess.gateway_session_id, provider)
                     except Exception:
                         _gen_cr.close()
                         raise
@@ -5912,6 +6034,9 @@ class AIOpenAIAPI(http.Controller):
                             system_prompt=_gen_sys_prompt,
                             temperature=temperature,
                             max_tokens=max_tokens,
+                            # Sessionskorrelation (T/12802): se den
+                            # icke-strömmande vägen ovan.
+                            extra_headers=_bifrost_headers,
                         ):
                             if event.type == 'thinking':
                                 # DeepSeek/OpenRouter reasoning — vidarebefordra
@@ -6612,12 +6737,12 @@ class AIOpenAIAPI(http.Controller):
                 # har svarat JA på exakt detta anrop i Pi:s dialog. Då finns
                 # godkännandet — det kom bara från en annan yta.
                 #
-                # HÅRDA STOPP undantas uttryckligen: de får ALDRIG köras på
-                # denna väg, ens med ett godkännande. Skälet är att Pi:s
-                # dialog visar en sammanfattning (modell/id/fält), inte hela
-                # anropet — för odoo_call_method/odoo_unlink kan det dölja
-                # vad som faktiskt körs. De kräver godkännande i en yta som
-                # visar hela anropet (Odoo-UI:t eller webhook-vägen).
+                # HÅRDA STOPP undantas från FLAGGAN: de får aldrig köras på
+                # ett förhandsbesked, eftersom flaggan sätts av anroparen
+                # innan någon människa har sett något. De går i stället genom
+                # SVARSKANALEN (hitl-hard-stop-pi-channel): där visas hela
+                # anropet för en människa och godkännandet binds till
+                # argumentens avtryck.
                 from odoo.addons.ai_agent_core.core.permission import (
                     _ODOO_EXEC_TOOLS, _ODOO_EXTERNAL_TOOLS)
                 _is_hard_stop = (
@@ -6655,12 +6780,14 @@ class AIOpenAIAPI(http.Controller):
                     # neka DIREKT — Pi får sitt nekande, frågar i sin egen
                     # dialog och kör om med `approved_by_user`.
                     #
-                    # Hårda stopp går aldrig hit: de nekas alltid på den här
-                    # ytan (Pi:s dialog visar bara en sammanfattning).
+                    # HÅRDA STOPP går genom kanalen på samma villkor
+                    # (hitl-hard-stop-pi-channel): klienten har då deklarerat
+                    # att den kan visa hela anropet och polla. Utan kanal
+                    # nekas de — men med en orsak som namnger den SAKNADE
+                    # kanalen, inte "förbjudet".
                     _handler = (_approval_handler_for(sess)
                                 if approval_channel else None)
-                    if (_needs_user_unmet and not _is_hard_stop
-                            and _handler is not None):
+                    if _needs_user_unmet and _handler is not None:
                         _req = _register_approval(
                             _handler, name, args, _decision, tool)
                         _answer = await _wait_for_approval(
@@ -6693,9 +6820,20 @@ class AIOpenAIAPI(http.Controller):
                             _decision.reason)
                         _log_denial(
                             sess, name, '', 'no approval channel connected')
+                        # hitl-hard-stop-pi-channel 3.2: ett hårt stopp som
+                        # nekas för att klienten inte pollar ska säga just
+                        # det — inte läsa som "förbjudet". Prefixet
+                        # `Permission denied: ` behålls så att Pi:s
+                        # `isApprovalDenial` fortfarande känner igen svaret.
+                        if _is_hard_stop:
+                            _denial_reason = (
+                                f'{name} requires human approval; '
+                                'no approval channel connected')
+                        else:
+                            _denial_reason = _decision.reason
                         return {'name': name,
                                 'result': ('Permission denied: '
-                                           + _decision.reason),
+                                           + _denial_reason),
                                 'is_error': True}
 
                 # Körtid mäts för spåret (session-observability). `_t0`
@@ -6759,11 +6897,35 @@ class AIOpenAIAPI(http.Controller):
             # här loggas och resultaten returneras ändå.
             if sess.exists():
                 try:
-                    _trace_tool_calls(sess, tool_calls, results)
+                    # SAVEPOINT (2026-11-24): `_upsert_trace` gör search()
+                    # → create(). Två parallella requests kan båda se "ingen
+                    # rad finns" och den andra kraschar på UNIQUE
+                    # (session_id, tool_call_id). Utan savepoint dödade det
+                    # HELA transaktionen — och `sess.exists()` på nästa rad
+                    # gav HTTP 500. Savepointen rullar tillbaka bara
+                    # spårraden; verktygssvaret består.
+                    # `request.env`, inte `self.env`: metoden ligger i en
+                    # http.Controller (AIOpenAIAPI) som inte har något
+                    # `.env`. `self.env` kastade AttributeError och då
+                    # skrevs ALDRIG spårraden — felet syntes bara som en
+                    # WARNING "could not write the tool trace" (mätt
+                    # 2026-12-12: 3 gånger i drift på session 31466).
+                    with request.env.cr.savepoint():
+                        _trace_tool_calls(sess, tool_calls, results)
                 except Exception as _trace_err:
                     _logger.warning(
                         'tools/run: could not write the tool trace '
                         '(session %s): %s', sess.id, _trace_err)
+                    # Transaktionen kan ha aborterats av savepointen sjalv
+                    # (InFailedSqlTransaction nar den redan var trasig).
+                    # Utan aterstallning kraschar `sess.exists()` nedan och
+                    # hela svaret blir 500 -- sparet far aldrig falla
+                    # verktygssvaret. Matt 2026-12-12: ett anrop gav
+                    # "current transaction is aborted" -> HTTP 500.
+                    try:
+                        request.env.cr.rollback()
+                    except Exception:
+                        pass
 
             # `session_uuid` krävs av godkännandekanalen: klienten pollar
             # `/ai/interrupt/poll` och svarar på `/ai/interrupt/respond`

@@ -1834,6 +1834,32 @@ def _close_provider_sync(provider):
             pass  # best-effort: tyst fallback — se etiketteringsregeln
 
 
+#: Bifrosts tak för sessions-id. Identiteten är ett UUID (36 tecken), långt
+#: under gränsen — men vi klipper defensivt så ett framtida längre id aldrig
+#: tyst avvisas av gatewayen.
+BIFROST_SESSION_ID_MAX = 64
+
+
+def bifrost_session_headers(gateway_session_id, provider=None):
+    """Per-anrops-headers för gatewayens sessionskorrelation.
+
+    Returnerar `{'x-bf-session-id': <gateway_session_id>}` eller None.
+    `gateway_session_id` är `ai.coworker.session.gateway_session_id` — ett
+    stabilt UUID, aldrig sessionsnamnet (visningsetiketten klipps olika på
+    olika ställen och matchar därför aldrig gateway-loggen).
+
+    `provider` får anges: då sätts inga `x-bf-*`-headers på en provider som
+    inte är en gateway (`is_bifrost`), samma regel som AgentLoops
+    `_session_headers` (bifrost-session-lankning 3.3).
+    """
+    if provider is not None and not getattr(provider, 'is_bifrost', False):
+        return None
+    key = (gateway_session_id or '').strip()
+    if not key:
+        return None
+    return {'x-bf-session-id': key[:BIFROST_SESSION_ID_MAX]}
+
+
 def _run_provider(coro, provider=None):
     """Kör en provider-coroutine och stäng providern — alltid.
 
