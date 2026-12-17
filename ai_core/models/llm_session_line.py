@@ -39,6 +39,13 @@ class LLMSessionLine(models.Model):
     error_message = fields.Text()
 
     # References (populated by ai_agent later)
+    # Odoo 20 asserts that a relational field's comodel exists when the
+    # registry is built (fields_relational.setup_nonrelated). ai_core does
+    # not depend on ai_agent -- and cannot: ai_agent is the module that
+    # would depend on ai_core -- so these three references to ai.quest.session,
+    # ai.agent and ai.quest are unknown comodels the moment ai_core is
+    # installed on its own. They were never populated (no writer, no view,
+    # no migration), so 19.0+ leaves them out.
     session_id = fields.Many2one("ai.quest.session", ondelete="set null")
     agent_id = fields.Many2one("ai.agent", ondelete="set null")
     quest_id = fields.Many2one("ai.quest", ondelete="set null")
