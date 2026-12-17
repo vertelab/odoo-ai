@@ -5730,7 +5730,7 @@ class AICoworker(models.Model):
     def _build_loop(self, provider, tools, model, system_prompt, max_rounds=None,
                     session=None, init_type=None, web_ui_session=None,
                     discuss_channel=None, discuss_bot_user=None,
-                    context_injection=None):
+                    context_injection=None, commit_checkpoint=None):
         """Build AgentLoop or loop based on orchestration mode.
 
         Supports: single, supervisor, buzz, linear, conference, automation.
@@ -5827,6 +5827,12 @@ class AICoworker(models.Model):
         # per-handling-semantik som en användare får i UI:t — och det är just
         # det som gör att transaktionen kan släppas.
         def _commit_checkpoint(_label):
+            # `commit_checkpoint=False`: anroparen äger transaktionen och
+            # en COMMIT skulle riva dess savepoints (OKF-cronen: en
+            # `RELEASE SAVEPOINT` på en borttagen savepoint gör
+            # transaktionen DÖD och varvet rullas tillbaka).
+            if commit_checkpoint is False:
+                return
             # I TEST får vi aldrig committa: TransactionCase äger
             # transaktionen och Odoo:s `forbidden()` slår till med
             # "Commit is forbidden in tests". Undantaget kastades inifrån
@@ -8314,7 +8320,7 @@ class AICoworker(models.Model):
     def run(self, prompt, system_prompt=None, force_model=None,
             force_agent=None, session=None, history=None,
             interrupt_handler=None, channel=None, records=None,
-            record=None, context_injection=None):
+            record=None, context_injection=None, commit_checkpoint=None):
         """Run quest synchronously and return AI response text.
 
         Designed for bridge integrations (html_editor, mail, webhook, etc.)
@@ -8423,7 +8429,8 @@ class AICoworker(models.Model):
                         interrupt_handler=interrupt_handler,
                         uid=self.env.uid,
                         context=dict(self.env.context),
-                        context_injection=context_injection)
+                        context_injection=context_injection,
+                        commit_checkpoint=commit_checkpoint)
                 except Exception as _e:  # noqa: BLE001
                     _nested_result['error'] = _e
 
@@ -8646,6 +8653,7 @@ class AICoworker(models.Model):
                     discuss_channel=channel,
                     discuss_bot_user=self._run_discuss_bot_user(),
                     context_injection=context_injection,
+                    commit_checkpoint=commit_checkpoint,
                 )
 
                 # PermissionEngine får användarens grupper (defense-in-depth):
@@ -9056,7 +9064,13 @@ class AICoworker(models.Model):
                             'försök (serialisering) — svaret levereras ändå',
                             self.name)
                         break
-                    self.env.cr.rollback()
+                    # `cr.rollback()` rullar tillbaka HELA transaktionen —
+                    # inte bara savepointen. I en OKF-cron-post som äger
+                    # varvet kastar det hela varvet (mätt 2026-12-17:
+                    # `remaining` stod still på 157 i timmar). Savepointen
+                    # är redan stängd av `with cr.savepoint()` ovan (den
+                    # rullade tillbaka sig själv) — vi behöver ingen
+                    # hel-transaktions-rollback här.
 
             _logger.info('Quest run completed: %s (%d in / %d out tokens)',
                         self.name, input_t, output_t)
@@ -11669,7 +11683,8 @@ def _run_learn_in_env(dbname, quest_id, session_id):
 def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
                          force_model=None, force_agent=None, session_id=None,
                          history=None, interrupt_handler=None, uid=None,
-                         context=None, context_injection=None):
+                         context=None, context_injection=None,
+                         commit_checkpoint=None):
     """Kör coworker.run() i en dedikerad tråd med egen DB-cursor/env.
 
     Nested-loop guard (2026-08-31): när run() anropas inifrån en redan
@@ -11691,4 +11706,5 @@ def _run_coworker_nested(dbname, coworker_id, prompt, system_prompt=None,
             prompt, system_prompt=system_prompt, force_model=force_model,
             force_agent=force_agent, session=session, history=history,
             interrupt_handler=interrupt_handler,
-            context_injection=context_injection)
+            context_injection=context_injection,
+            commit_checkpoint=commit_checkpoint)
