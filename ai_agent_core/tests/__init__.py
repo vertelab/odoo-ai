@@ -39,6 +39,7 @@ from . import test_memory_consolidation
 # retention_days deklarerades i data men lästes av ingen kod.
 from . import test_retention_enforcement
 from . import test_okf_dirty_bridge
+from . import test_okf_cron_transaction
 from . import test_okf_dirty_self_reignite
 from . import test_okf_hybrid_search
 from . import test_okf_document_view

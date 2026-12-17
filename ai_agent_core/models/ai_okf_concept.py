@@ -3254,14 +3254,34 @@ class AIOkfConcept(models.Model):
         Felet fortplantade sig tidigare upp i anroparens write() och gav 500
         på AI-endpoints (ledningssystem 2026-10-07, 67 ggr/dygn, spridda över
         hela arbetsdagen).
+
+        LÅSET ÄR ETT ADVISORY-LÅS, INTE `SELECT ... FOR UPDATE` (mätt
+        2026-12-17). `FOR UPDATE` tar ett RADLÅS på `ir_config_parameter`-
+        raden — en GLOBAL rad som varje OKF-körning rör. En transaktion som
+        håller låset (t.ex. en lång indexerings-cron som väntar på en LLM-
+        sammanfattning) blockerar därmed VARJE annan worker som råkar bumpa
+        räknaren, och en väntande transaktion som redan läst raden dör med
+        "could not serialize access due to concurrent update" (REPEATABLE
+        READ — Odoos isolationsnivå).
+
+        `pg_advisory_xact_lock` serialiserar bumpen på samma sätt men tar
+        INGET radlås: ingen annan transaktion som bara läser raden (Odoos
+        parameter-cache, `get_param`) blir blockerad eller dör. Låset släpps
+        automatiskt vid COMMIT/ROLLBACK (xact-varianten).
         """
         icp = self.env['ir.config_parameter']
         key = 'okf.access_cache_version'
         try:
             with self.env.cr.savepoint():
+                # Samma serialisering som radlåset gav, men utan att låsa
+                # raden för andra läsare. Låsnyckeln är en hash av parameterns
+                # namn, så varje parameter får sin egen kö.
+                self.env.cr.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
+                self.env.cr.fetchone()
                 self.env.cr.execute(
                     "SELECT value FROM ir_config_parameter "
-                    "WHERE key = %s FOR UPDATE", (key,))
+                    "WHERE key = %s", (key,))
                 row = self.env.cr.fetchone()
                 try:
                     current = int(row[0]) if row and row[0] else 0

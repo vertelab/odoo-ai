@@ -2044,8 +2044,23 @@ class AIOkfMixin(models.AbstractModel):
                     skipped_for_time += 1
                     continue
                 try:
-                    concepts = rec._okf_index_record(
-                        max_chars=max_chars, session=session)
+                    # EN SAVEPOINT PER POST (mätt 2026-12-17). Indexeringen
+                    # sammanfattar via `coworker.run()`, vars checkpoint-
+                    # callback COMMITTAR transaktionen (ai_coworker.py
+                    # `_commit_checkpoint`). En COMMIT tar bort ALLA
+                    # savepoints i transaktionen — inklusive cron_tick:s
+                    # egen. `RELEASE SAVEPOINT "<uuid>"` svarar då "does not
+                    # exist", och motorn tolkade det som en död transaktion
+                    # och rullade tillbaka hela körningen: `remaining` stod
+                    # still på 120 och `okf_dirty` rensades aldrig.
+                    #
+                    # Savepointen här isolerar postens arbete: en post som
+                    # kastar rullas tillbaka UTAN att förgifta resten av
+                    # varvet, och en post som committar mitt i lämnar
+                    # ändå sitt arbete kvar (COMMIT:en är durable).
+                    with self.env.cr.savepoint():
+                        concepts = rec._okf_index_record(
+                            max_chars=max_chars, session=session)
                 except Exception as e:  # noqa: BLE001
                     # Posten förblir dirty och plockas upp nästa varv.
                     # exc_info: ett kraschande resultat får inte se ut som
@@ -2061,6 +2076,7 @@ class AIOkfMixin(models.AbstractModel):
                         'model': model_name, 'id': rec.id,
                         'role': 'failed', 'detail': str(e),
                     })
+                    self._okf_recover_transaction(e)
                     continue
                 if not concepts:
                     # Avförd eller omogen post: kvar i kön, ingen rad.
@@ -2107,6 +2123,42 @@ class AIOkfMixin(models.AbstractModel):
             },
             'objects': objects,
         }
+
+    @api.model
+    def _okf_recover_transaction(self, exc):
+        """Få transaktionen ur `InFailedSqlTransaction` efter en post som kastat.
+
+        En post som kastar ett DATABASFEL (lock timeout, serialisering,
+        dödläge) lämnar anslutningen i `InFailedSqlTransaction`. Varje
+        efterföljande statement svarar då `current transaction is aborted` —
+        inklusive sökningen efter nästa post och `set_param` för rotationen.
+        `ROLLBACK TO SAVEPOINT` räcker inte: PostgreSQL har redan kastat
+        hela transaktionen. Bara `cr.rollback()` tar oss ur det läget.
+
+        Det kostar postens arbete — men posten misslyckades ändå, och
+        alternativet är ett varv som står still i evighet.
+
+        I TEST är `cr.rollback` patchad till Odoo:s `forbidden` och får inte
+        anropas (TransactionCase äger transaktionen). Då gör vi ingenting:
+        testet rullar ändå tillbaka.
+        """
+        try:
+            self.env.cr.execute('SELECT 1')
+            return
+        except Exception:  # noqa: BLE001 — varje fel betyder "inte användbar"
+            pass
+        _logger.warning(
+            'OKF cron: the transaction was aborted by %s — rolling back '
+            'before continuing', exc)
+        if getattr(self.env.cr.rollback, '__name__', '') == 'forbidden':
+            return
+        try:
+            self.env.cr.rollback()
+            self.env.invalidate_all()
+        except Exception:  # noqa: BLE001 — en död anslutning kan inte rullas
+            _logger.error(
+                'OKF cron: could not roll back after a failed record — '
+                'the connection may be gone')
 
     def _okf_run_tokens(self, session, started, ended=None):
         """Debiteringstokens som DEN HÄR körningen orsakade (D6/D7).
