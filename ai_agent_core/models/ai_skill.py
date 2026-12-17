@@ -139,12 +139,12 @@ class AISkill(models.Model):
     def _compute_session_line_count(self):
         for r in self:
             r.session_line_count = self.env['ai.coworker.session.line'].search_count(
-                [('skill_id', '=', r.id)])
+                [('skill_ids', 'in', r.id)])
 
     def _compute_session_tokens_30d(self):
         for r in self:
             r.session_tokens_last_30d = self.env['ai.coworker.session.line']._tokens_this_month(
-                extra=[('skill_id', '=', r.id)])
+                extra=[('skill_ids', 'in', r.id)])
 
     def action_open_session_lines(self):
         """Open coworker session lines produced by this skill (stat button)."""
@@ -152,7 +152,7 @@ class AISkill(models.Model):
             'name': 'Agenter', 'type': 'ir.actions.act_window',
             'res_model': 'ai.coworker.session.line', 'view_mode': 'list,form',
             'views': [[False, 'list'], [False, 'form']],
-            'domain': [('skill_id', '=', self.id)],
+            'domain': [('skill_ids', 'in', self.id)],
         }
 
     def action_improve(self):
