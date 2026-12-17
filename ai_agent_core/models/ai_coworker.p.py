@@ -5937,7 +5937,6 @@ class AICoworker(models.Model):
         # ── Single agent mode ──
         if mode == 'single' or len(self.agent_ids) <= 1:
             agent_rel = self.agent_ids[:1] if self.agent_ids else None
-            agent = agent_rel.agent_id if agent_rel else None
             # Kopplingens effektiva modell: override → agentens model_id
             # (coworker-agent-model). Tomt → medarbetarens modell.
             _eff = agent_rel._effective_model() if agent_rel else None
