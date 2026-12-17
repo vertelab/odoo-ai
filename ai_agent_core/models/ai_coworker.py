@@ -9064,7 +9064,13 @@ class AICoworker(models.Model):
                             'försök (serialisering) — svaret levereras ändå',
                             self.name)
                         break
-                    self.env.cr.rollback()
+                    # `cr.rollback()` rullar tillbaka HELA transaktionen —
+                    # inte bara savepointen. I en OKF-cron-post som äger
+                    # varvet kastar det hela varvet (mätt 2026-12-17:
+                    # `remaining` stod still på 157 i timmar). Savepointen
+                    # är redan stängd av `with cr.savepoint()` ovan (den
+                    # rullade tillbaka sig själv) — vi behöver ingen
+                    # hel-transaktions-rollback här.
 
             _logger.info('Quest run completed: %s (%d in / %d out tokens)',
                         self.name, input_t, output_t)
