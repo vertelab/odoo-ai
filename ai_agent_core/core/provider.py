@@ -1544,17 +1544,20 @@ def resolve_provider_from_coworker(coworker, agent_rel=None):
         return None, None
 
     if agent_rel:
-        agent = agent_rel.agent_id
+        rel = agent_rel
     elif coworker.agent_ids:
-        agent = coworker.agent_ids[0].agent_id
+        rel = coworker.agent_ids[0]
     else:
         return None, None
 
-    if not agent or not agent.model_id:
+    # Kopplingens effektiva modell: override → agentens model_id
+    # (coworker-agent-model). Providern följer den valda modellen.
+    model = rel._effective_model()
+    if not model:
         return None, None
 
-    provider = resolve_provider_from_model(agent.model_id)
-    return provider, agent.model_id
+    provider = resolve_provider_from_model(model)
+    return provider, model
 
 
 def get_default_provider(env=None):
