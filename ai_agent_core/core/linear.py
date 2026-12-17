@@ -111,7 +111,10 @@ class LinearLoop:
             # (mätt 35–39 s idle-in-transaction, T/50690).
             self._checkpoint('round-start')
 
-            agent_model = agent.model_id._get_api_name() if agent and agent.model_id else self.base_model
+            # Kopplingens effektiva modell: override → agentens model_id
+            # (coworker-agent-model). Tomt → basmodellen.
+            _eff = agent_rel._effective_model()
+            agent_model = _eff._get_api_name() if _eff else self.base_model
             agent_system = self.base_system
             if agent:
                 agent_system = (

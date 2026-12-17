@@ -2831,8 +2831,10 @@ class AICoworker(models.Model):
                 "\n\n## Sammanfattning av tidigare konversation\n"
                 f"{self.buzz_channel_session_id.summary}")
 
-        # Use agent's own model if available
-        model = agent.model_id._get_api_name() if agent and agent.model_id else None
+        # Kopplingens effektiva modell: override → agentens model_id
+        # (coworker-agent-model).
+        _eff = agent_rel._effective_model()
+        model = _eff._get_api_name() if _eff else None
         return self.run(
             prompt, system_prompt=system + summary_ctx,
             force_model=model, force_agent=agent)
@@ -4907,8 +4909,9 @@ class AICoworker(models.Model):
                 # ai.coworker.agent är sorterad 'sequence asc' — första
                 # posten är den ledande agenten.
                 lead = default_coworker.agent_ids[:1]
-                if lead and lead.agent_id.model_id:
-                    return lead.agent_id.model_id
+                _eff = lead._effective_model() if lead else None
+                if _eff:
+                    return _eff
         except Exception:
             pass  # best-effort: tyst fallback — se etiketteringsregeln
 
@@ -5935,7 +5938,10 @@ class AICoworker(models.Model):
         if mode == 'single' or len(self.agent_ids) <= 1:
             agent_rel = self.agent_ids[:1] if self.agent_ids else None
             agent = agent_rel.agent_id if agent_rel else None
-            agent_model = agent.model_id._get_api_name() if agent and agent.model_id else model
+            # Kopplingens effektiva modell: override → agentens model_id
+            # (coworker-agent-model). Tomt → medarbetarens modell.
+            _eff = agent_rel._effective_model() if agent_rel else None
+            agent_model = _eff._get_api_name() if _eff else model
             return AgentLoop(
                 provider=provider, tools=tools,
                 config=AgentConfig(
@@ -6516,8 +6522,9 @@ class AICoworker(models.Model):
         Speglar ProviderFactory.from_coworker:s uppslagning men returnerar
         recordet i stället för en AIProvider-instans.
         """
-        agent = self.agent_ids[:1].agent_id if self.agent_ids else None
-        model = agent.model_id if agent and agent.model_id else self.model_id
+        agent_rel = self.agent_ids[:1] if self.agent_ids else None
+        _eff = agent_rel._effective_model() if agent_rel else None
+        model = _eff if _eff else self.model_id
         return model.provider if model and model.provider else None
 
     # ── Användarkontext före extern dispatch (external-agent-runtime D5) ──
@@ -6849,7 +6856,10 @@ class AICoworker(models.Model):
         specialists = []
         for agent_rel in self.agent_ids:
             agent = agent_rel.agent_id
-            agent_model = agent.model_id._get_api_name() if agent and agent.model_id else model
+            # Kopplingens effektiva modell: override → agentens model_id
+            # (coworker-agent-model).
+            _eff = agent_rel._effective_model()
+            agent_model = _eff._get_api_name() if _eff else model
             agent_skills_context = ''
             for skill in agent.skill_ids:
                 agent_skills_context += f'\n### Skill: {skill.name}\n{skill.recipe_text or skill.description or ""}\n'
@@ -8448,14 +8458,15 @@ class AICoworker(models.Model):
                 raise _nested_result['error']
             return _nested_result['value']
 
-        # Resolve model — force_model (7.5) → agent-modell → standard
+        # Resolve model — force_model (7.5) → kopplingens effektiva modell
+        # (override → agentens model_id) → standard
         from odoo.addons.ai_agent_core.core.provider import get_default_model_name
         model = force_model or get_default_model_name()
         if not force_model:
             for qa in self.agent_ids:
-                agent = qa.agent_id
-                if agent.model_id and agent.model_id.name:
-                    model = agent.model_id._get_api_name()
+                _eff = qa._effective_model()
+                if _eff and _eff.name:
+                    model = _eff._get_api_name()
                     break
 
         # FÖRKONTROLL (agent-model-resolution D2): kan en provider lösas upp?
@@ -11576,10 +11587,13 @@ class AICoworkerAgent(models.Model):
         store=False, readonly=True,
         help='Inherited from the coworker — to hide the role column in team modes.')
 
-    # Display fields for the coworker form Agents tab (like legacy ai_agent)
+    # Modell-override per koppling (coworker-agent-model). Tomt = ärv
+    # agentens model_id. Läses via _effective_model() — aldrig agent.model_id
+    # direkt på en uppslagsplats.
     agent_model_id = fields.Many2one(
-        'ai.model', compute='_compute_agent_model_id', string='Model', store=False,
-        help='Agent model shown on the assignment row.')
+        'ai.model', string='Model',
+        help='Model override for this coworker ↔ agent connection. '
+             'Empty = inherit the agent\'s own model_id.')
     agent_tools_display = fields.Char(
         'Tools', compute='_compute_agent_display', store=False,
         help='Comma-separated tool names of the assigned agent.')
@@ -11587,10 +11601,14 @@ class AICoworkerAgent(models.Model):
         'Memories', compute='_compute_agent_display', store=False,
         help='Comma-separated memory names of the assigned agent.')
 
-    @api.depends('agent_id.model_id')
-    def _compute_agent_model_id(self):
-        for rec in self:
-            rec.agent_model_id = rec.agent_id.model_id
+    def _effective_model(self):
+        """Kopplingens effektiva modell: override → agentens model_id.
+
+        Tom recordset när varken override eller agentmodell är satt —
+        anroparen faller då tillbaka på default-kedjan.
+        """
+        self.ensure_one()
+        return self.agent_model_id or self.agent_id.model_id
 
     @api.depends('agent_id.tool_ids.name', 'agent_id.memory_ids.memory_id.name')
     def _compute_agent_display(self):

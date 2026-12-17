@@ -114,7 +114,11 @@ class AIModel(models.Model):
         if not model_real:
             return self.browse()
         if quest and quest.agent_ids:
-            matched = quest.agent_ids.agent_id.model_id.filtered(
+            # Kopplingens effektiva modell (override → agentens model_id) —
+            # coworker-agent-model.
+            matched = quest.agent_ids.mapped('agent_model_id') \
+                | quest.agent_ids.agent_id.model_id
+            matched = matched.filtered(
                 lambda m: m and (m.name == model_real or m.api_name == model_real))
             if matched:
                 return matched[:1]

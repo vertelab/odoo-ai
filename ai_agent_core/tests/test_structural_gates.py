@@ -1480,3 +1480,62 @@ class StructuralGateLanguage(TransactionCase):
             if not hit:
                 stale.append(pattern)
         self.assertFalse(stale, 'Undantag som inte matchar något:\n  ' + '\n  '.join(stale))
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Grind — modelluppslag läser kopplingens effektiva modell
+# (coworker-agent-model)
+# ──────────────────────────────────────────────────────────────────────
+
+#: Filer där modelluppslag görs för en agent-koppling. Varje förekomst av
+#: `agent.model_id` här är en andra sanning om samma regel som
+#: `ai.coworker.agent._effective_model()` — och en override som tystnar.
+AGENT_MODEL_LOOKUP_FILES = (
+    'models/ai_coworker.py',
+    'models/ai_model.py',
+    'core/linear.py',
+    'core/provider.py',
+)
+
+
+def _agent_model_lookups(root):
+    """Returnerar ``[(relpath, lineno, line)]`` för `agent.model_id` i uppslag.
+
+    Undantar `_effective_model()` själv (där ärvningen bor) och kommentarer.
+    """
+    hits = []
+    for rel in AGENT_MODEL_LOOKUP_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        for lineno, line in enumerate(
+                path.read_text(encoding='utf-8').split('\n'), 1):
+            stripped = line.strip()
+            if stripped.startswith('#'):
+                continue
+            if 'agent.model_id' not in line:
+                continue
+            # `_effective_model()` är den enda platsen som får läsa
+            # agentens model_id direkt — det är där ärvningen sker.
+            if 'self.agent_model_id or self.agent_id.model_id' in line:
+                continue
+            hits.append((rel, lineno, stripped))
+    return hits
+
+
+class StructuralGateAgentModelLookup(TransactionCase):
+    """Grind: modelluppslag går via `_effective_model()`, inte agent.model_id.
+
+    `ai.coworker.agent.agent_model_id` är en override per koppling. Läser
+    en uppslagsplats `agent.model_id` direkt förbi den, tystnar overriden
+    för den vägen — och två regler om samma sak glider isär.
+    """
+
+    def test_model_lookups_use_effective_model(self):
+        hits = _agent_model_lookups(MODULE_ROOT)
+        self.assertFalse(
+            hits,
+            'Modelluppslag läser agent.model_id direkt i stället för '
+            'kopplingens _effective_model() (coworker-agent-model):\n  '
+            + '\n  '.join(f'{rel}:{lineno}: {line}' for rel, lineno, line in hits),
+        )
