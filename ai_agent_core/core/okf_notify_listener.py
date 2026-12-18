@@ -113,8 +113,8 @@ class OkfNotifyListener:
                 # Debounce: samla i ett fönster så en burst blir en batch.
                 self._stop.wait(DEBOUNCE_SECONDS)
                 batch, pending = pending, []
-                _logger.info('OKF notify: %d notification(s) -> %s',
-                             len(batch), batch[:5])
+                _logger.debug('OKF notify: %d notification(s) -> %s',
+                              len(batch), batch[:5])
                 self._index_batch(batch)
 
         try:
@@ -161,8 +161,8 @@ class OkfNotifyListener:
         seen = self._parse_payloads(payloads)
         if not seen:
             return
-        _logger.info('OKF notify: indexing %d record(s): %s',
-                     len(seen), seen[:5])
+        _logger.debug('OKF notify: indexing %d record(s): %s',
+                      len(seen), seen[:5])
 
         try:
             registry = Registry(self.dbname)
