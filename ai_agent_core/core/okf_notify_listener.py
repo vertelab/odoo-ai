@@ -183,6 +183,19 @@ class OkfNotifyListener:
                         continue
                     try:
                         with env.cr.savepoint():
+                            # En worker per post: alla workers lyssnar på
+                            # samma kanal och får samma notis. En advisory
+                            # lock (per post) gör att bara en indexerar —
+                            # de andra hoppar över (lock_timeout).
+                            env.cr.execute(
+                                'SET LOCAL lock_timeout = 200')
+                            env.cr.execute(
+                                'SELECT pg_try_advisory_xact_lock('
+                                'hashtext(%s))',
+                                ('okf_notify:%s:%s' % (
+                                    table_name, res_id),))
+                            if not env.cr.fetchone()[0]:
+                                continue
                             rec = env[model_name].sudo().browse(res_id)
                             if not rec.exists():
                                 continue
