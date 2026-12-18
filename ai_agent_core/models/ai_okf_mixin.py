@@ -125,20 +125,23 @@ class AIOkfMixin(models.AbstractModel):
         """
         res = super()._auto_init()
         self._okf_ensure_notify_trigger()
-        self._okf_start_notify_listener()
         return res
 
-    @api.model
-    def _okf_start_notify_listener(self):
-        """Starta NOTIFY-lyssnaren (idempotent per process).
+    def _register_hook(self):
+        """Starta NOTIFY-lyssnaren vid varje registry-load.
+
+        `_auto_init` körs bara vid moduluppgradering (`init_models`) — inte
+        vid normal serverstart. `_register_hook` körs vid varje registry-
+        load (registry.py:361, när `self.ready`), alltså en gång per
+        worker-process vid start.
 
         Lyssnaren är en daemon-tråd med en egen DB-anslutning (samma
-        mönster som `bus.ImDispatch` och `jobrunner`). Den startas vid
-        `_auto_init` — alltså en gång per worker-process, inte per
-        modell: `start_listener` är idempotent via `is_alive()`.
+        mönster som `bus.ImDispatch` och `jobrunner`). `start_listener` är
+        idempotent via `is_alive()` — en tråd per process.
 
         Kraschar lyssnaren → cronen (1 h) tar över. Ingen retry-loop.
         """
+        res = super()._register_hook()
         try:
             from odoo.addons.ai_agent_core.core.okf_notify_listener import (
                 start_listener)
@@ -147,6 +150,7 @@ class AIOkfMixin(models.AbstractModel):
             _logger.debug(
                 'OKF notify listener could not start — the hourly cron '
                 'is the safety net', exc_info=True)
+        return res
 
     @api.model
     def _okf_ensure_notify_trigger(self):
