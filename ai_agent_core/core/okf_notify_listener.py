@@ -168,16 +168,18 @@ class OkfNotifyListener:
             registry = Registry(self.dbname)
             with registry.cursor() as cr:
                 env = Environment(cr, SUPERUSER_ID, {})
+                # Triggern skickar TG_TABLE_NAME (tabellnamnet, 'res_partner')
+                # — `env[...]` vill ha modellnamnet ('res.partner').
+                # `ir.model` har inget `table`-fält i Odoo 18, så vi bygger
+                # kartan ur registret: modell → `_table`.
+                table_to_model = {
+                    Model._table: name
+                    for name, Model in env.registry.models.items()
+                    if getattr(Model, '_table', None)
+                }
                 for table_name, res_id in seen:
-                    # Triggern skickar TG_TABLE_NAME (tabellnamnet,
-                    # 'res_partner') — `env[...]` vill ha modellnamnet
-                    # ('res.partner'). Slå upp via ir.model.
-                    model = env['ir.model'].sudo().search(
-                        [('table', '=', table_name)], limit=1)
-                    if not model:
-                        continue
-                    model_name = model.model
-                    if model_name not in env:
+                    model_name = table_to_model.get(table_name)
+                    if not model_name or model_name not in env:
                         continue
                     try:
                         with env.cr.savepoint():
