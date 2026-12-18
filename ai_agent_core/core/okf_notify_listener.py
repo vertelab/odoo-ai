@@ -161,6 +161,8 @@ class OkfNotifyListener:
         seen = self._parse_payloads(payloads)
         if not seen:
             return
+        _logger.info('OKF notify: indexing %d record(s): %s',
+                     len(seen), seen[:5])
 
         try:
             registry = Registry(self.dbname)
