@@ -161,6 +161,18 @@ class AIOkfMixin(models.AbstractModel):
         if not table:
             return
 
+        # En abstrakt modell har `_auto = False` och ingen tabell —
+        # `_auto_init` anropas ändå för den (ai.memory.mixin), och ett
+        # CREATE TRIGGER på en tabell som inte finns förgiftar
+        # transaktionen (mätt 2026-12-18: "relation ai_memory_mixin does
+        # not exist" i loggen). Hoppa över om tabellen inte finns.
+        cr.execute(
+            'SELECT 1 FROM information_schema.tables '
+            'WHERE table_name = %s AND table_schema = current_schema()',
+            (table,))
+        if not cr.fetchone():
+            return
+
         def _q(name):
             return '"%s"' % name.replace('"', '""')
 

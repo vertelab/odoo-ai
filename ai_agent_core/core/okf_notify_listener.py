@@ -72,7 +72,9 @@ class OkfNotifyListener:
         """En egen psycopg2-anslutning till samma databas."""
         import psycopg2
         from odoo.sql_db import connection_info_for
-        info = connection_info_for(self.dbname)
+        # `connection_info_for` returnerar (dbname, connection_params) —
+        # inte en dict.
+        _dbname, info = connection_info_for(self.dbname)
         conn = psycopg2.connect(**info)
         conn.set_isolation_level(
             psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
