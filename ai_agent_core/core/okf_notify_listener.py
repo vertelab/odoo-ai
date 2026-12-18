@@ -113,6 +113,8 @@ class OkfNotifyListener:
                 # Debounce: samla i ett fönster så en burst blir en batch.
                 self._stop.wait(DEBOUNCE_SECONDS)
                 batch, pending = pending, []
+                _logger.info('OKF notify: %d notification(s) -> %s',
+                             len(batch), batch[:5])
                 self._index_batch(batch)
 
         try:
