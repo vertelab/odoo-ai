@@ -168,7 +168,15 @@ class OkfNotifyListener:
             registry = Registry(self.dbname)
             with registry.cursor() as cr:
                 env = Environment(cr, SUPERUSER_ID, {})
-                for model_name, res_id in seen:
+                for table_name, res_id in seen:
+                    # Triggern skickar TG_TABLE_NAME (tabellnamnet,
+                    # 'res_partner') — `env[...]` vill ha modellnamnet
+                    # ('res.partner'). Slå upp via ir.model.
+                    model = env['ir.model'].sudo().search(
+                        [('table', '=', table_name)], limit=1)
+                    if not model:
+                        continue
+                    model_name = model.model
                     if model_name not in env:
                         continue
                     try:
