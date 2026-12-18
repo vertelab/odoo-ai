@@ -105,6 +105,106 @@ class AIOkfMixin(models.AbstractModel):
         help='When the OKF fields were last generated.')
 
     # ==================================================================
+    # NOTIFY-trigger — en dirty-post väcker indexeraren direkt
+    # ==================================================================
+
+    #: PostgreSQL-kanalen som triggern skickar på och lyssnaren lyssnar på.
+    OKF_NOTIFY_CHANNEL = 'okf_dirty'
+
+    @api.model
+    def _auto_init(self):
+        """Skapa NOTIFY-triggern per modell (idempotent).
+
+        Triggern skickar `pg_notify('okf_dirty', '<tabell>:<id>')` när
+        `okf_dirty` övergår till True — så indexeraren plockar upp posten
+        inom sekunder i stället för att vänta på nästa cron-varv.
+
+        `_auto_init` anropas av Odoo för varje konkret modell som ärver
+        mixinen, med `self._table` = den konkreta tabellen. Samma plats
+        som GIN-indexen (ai_graph_node._ensure_graph_indexes).
+        """
+        res = super()._auto_init()
+        self._okf_ensure_notify_trigger()
+        self._okf_start_notify_listener()
+        return res
+
+    @api.model
+    def _okf_start_notify_listener(self):
+        """Starta NOTIFY-lyssnaren (idempotent per process).
+
+        Lyssnaren är en daemon-tråd med en egen DB-anslutning (samma
+        mönster som `bus.ImDispatch` och `jobrunner`). Den startas vid
+        `_auto_init` — alltså en gång per worker-process, inte per
+        modell: `start_listener` är idempotent via `is_alive()`.
+
+        Kraschar lyssnaren → cronen (1 h) tar över. Ingen retry-loop.
+        """
+        try:
+            from odoo.addons.ai_agent_core.core.okf_notify_listener import (
+                start_listener)
+            start_listener(self.env.cr.dbname)
+        except Exception:  # noqa: BLE001 — cronen tar över
+            _logger.debug(
+                'OKF notify listener could not start — the hourly cron '
+                'is the safety net', exc_info=True)
+
+    @api.model
+    def _okf_ensure_notify_trigger(self):
+        """Skapa funktionen + triggern på `self._table` (idempotent).
+
+        Varje DDL ligger i en SAVEPOINT: en tabell som inte finns än eller
+        en roll utan rättighet får inte förgifta transaktionen och stoppa
+        hela modulinladdningen.
+        """
+        cr = self.env.cr
+        table = self._table
+        if not table:
+            return
+
+        def _q(name):
+            return '"%s"' % name.replace('"', '""')
+
+        def _run(sql, label):
+            cr.execute('SAVEPOINT okf_notify')
+            try:
+                cr.execute(sql)
+                cr.execute('RELEASE SAVEPOINT okf_notify')
+                return True
+            except Exception as e:  # noqa: BLE001
+                cr.execute('ROLLBACK TO SAVEPOINT okf_notify')
+                _logger.debug(
+                    'OKF notify trigger skipped for %s: %s', label, e)
+                return False
+
+        # Funktionen är generisk (en för alla tabeller): kanalnamnet är
+        # fast, payloaden bär tabell + id.
+        _run(
+            "CREATE OR REPLACE FUNCTION okf_dirty_notify() RETURNS trigger "
+            "AS $$ "
+            "BEGIN "
+            "    IF TG_OP = 'DELETE' THEN RETURN NULL; END IF; "
+            "    IF NEW.okf_dirty IS TRUE AND (TG_OP = 'INSERT' "
+            "            OR OLD.okf_dirty IS NOT TRUE) THEN "
+            "        PERFORM pg_notify('%s', "
+            "            TG_TABLE_NAME || ':' || NEW.id); "
+            "    END IF; "
+            "    RETURN NULL; "
+            "END; "
+            "$$ LANGUAGE plpgsql" % self.OKF_NOTIFY_CHANNEL,
+            'okf_dirty_notify()')
+
+        # Triggern: bara flaggans övergång False→True är en notis. En
+        # vanlig UPDATE på raden (write_date) ska inte väcka indexeraren.
+        _run(
+            'DROP TRIGGER IF EXISTS okf_dirty_notify ON %s' % _q(table),
+            table)
+        _run(
+            'CREATE TRIGGER okf_dirty_notify '
+            'AFTER INSERT OR UPDATE OF okf_dirty ON %s '
+            'FOR EACH ROW EXECUTE FUNCTION okf_dirty_notify()' % _q(table),
+            table)
+
+    # ==================================================================
     # Källmetoder — modellen svarar, mixinen läser aldrig själv
     # ==================================================================
 
