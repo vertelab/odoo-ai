@@ -47,6 +47,7 @@ ai_agent_core/core/improve.py
 ai_agent_core/core/interrupt.py
 ai_agent_core/core/linear.py
 ai_agent_core/core/loop.py
+ai_agent_core/core/okf_notify_listener.py
 ai_agent_core/core/okf_temporal.py
 ai_agent_core/core/permission.py
 ai_agent_core/core/provider.py
@@ -184,6 +185,7 @@ ai_agent_core/migrations/18.0.2.0.120/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.121/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.122/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.125/post-migrate.py
+ai_agent_core/migrations/18.0.2.0.134/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.19/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.21/post-migrate.py
 ai_agent_core/migrations/18.0.2.0.22/post-migrate.py
@@ -374,6 +376,7 @@ ai_agent_core/tests/test_okf_fail_closed.py
 ai_agent_core/tests/test_okf_hybrid_search.py
 ai_agent_core/tests/test_okf_memory.py
 ai_agent_core/tests/test_okf_mixin.py
+ai_agent_core/tests/test_okf_notify_trigger.py
 ai_agent_core/tests/test_okf_owner_action.py
 ai_agent_core/tests/test_okf_owner_scoping.py
 ai_agent_core/tests/test_okf_personal_budget_scope.py
