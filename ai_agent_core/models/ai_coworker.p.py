@@ -8557,7 +8557,10 @@ class AICoworker(models.Model):
                 _always_ids = {s.id for s in _always}
                 _matched = [s for s in skill_recs
                             if s.id not in _always_ids and _triggered(s)]
-                _chosen = _always + _matched if _matched else list(skill_recs)
+                # 2026-12-21: ingen träff → bara orchestration (always), inte alla.
+                # Samma fix som stream.py:5187 — fallbacken skickade hela
+                # domänkatalogen (~72 600 tok) på varje prompt utan nyckelordsträff.
+                _chosen = _always + _matched
                 # Räkna användning — billig direkt-UPDATE så att write_date
                 # inte churnar på varje körning (use_count är ren statistik).
                 #
