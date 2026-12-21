@@ -149,6 +149,15 @@
          x="319.77063"
          y="171.78708"
          id="tspan2041" /></text>
+    <image
+       width="22.4"
+       height="26.0"
+       preserveAspectRatio="none"
+       style="stroke-width:1.40431;image-rendering:optimizeQuality"
+       xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAEFklEQVR4nO3ZTWhcVRQH8F9SY7VQsGkxoJtA1aTWtljduCpoomBbN1JxYeuuESyt4kJXRl21oFAtihZErG404Kb1CxNcqAh+FZtUmyqKgggtmo2itmnr4swjL8PMm3lv3gtZ5A/DDPPux/nfe//nnHteV39/vwpxDQ7iSuzBL1VN1F3RuJdhH05hB7bhOzyFy6uYsAoit+ErsRMr8VbtswKj+KLWplSUSeQqPI9PsAk/4W7cX/vcLnZoEz7DEawpa/KyiOwQRu7FRbyAjXg/1eZjbMbTOIedmMZudHVqQKdE1uJDvI0+sRs3C3383aD9P0InGzCOXrwiSK7rxJCiRHrwOKZwJ2Ywgi042Ub/HzCM+3Cm1u9b7McVRQwqQiQ96XK8gQEcxqWcY41hUBzFZeYW5668RuUh0icEmhyD02JVd+Fs3olTmBFHcYsgsRYf4CiubXeQdoh0CWNPCoH+KwS7ERO5TM7Gp0Jfj+AvEXumBMllrTq3IrJRuMrXsRrvYb0Q7H8FDc7CrHDhg3hHuPSDIvbcmtWxGZEVwtgvRfD6HQ9iK37u3N6W+A334h78Ktz254LkykYdGhHZLtKJUZFqHBYrdKR8e1viKG7EAXHE94p4tau+YVeDpDHteXbizUpMzI8HhIdMMC+IttLIayJgXV2yUXnQK1z9q1mNsoi8WPveLbZznwiEC4We2pw/ivjSjZeaNc4isgc34RhWCe8xJfKqqjGEb2pzrhJu/hY83KxDq6M1LcQ/LEjcIPKqceGay8aAWLiPxCKeFmnMEE5kdWw3so+LYDUiovgd+Fp5+kl0cEK4+Bk8IRZrrJ0B8qQos8IVDwh3eFHoZ1qc4eU5xkrQUzdGtzl3f0COoFskaUyv1jERffdjUj79DOG42NU1Qgebxa6fyWtUJ/eRev1crz39pHWw3nwdTBY1powbYiP9HBeZQFo/vSLFmFJQB1nIiuxFrp+rRWY8ItKbGTxTe/akcKWz4jiN4o8CczS0r2wiCQbwrEjF05jAozo4QprYV1VdK9HP1tR/23SogyxUtSMLPl5VO7LgWCKy2LBEZLFhichiwxKRxYYsIpW8IusQTW3KIrJQhYZ2kRQkGqIRkWGR2CUXpQnVFBraxSDeNf8itr2+USMi4+aunGfFu7/kotRXkbGNkFzEJsW7yOQitkHcMOeh2dGqLzTMivLpKcULDe0iXZDYW/svbcu5Rp1aea30KowpXmhoF/UFifprdFO0636TAkFV+mmmg6Sw0RJ540jZ+smlgywUCYhl6KeQDrLQSWQvqp/COshCGSlKu/rpWAdZaFR86AQ9eEi8f+zFBXNvZJPff9aev4zzZU1cdtJ4HodwnTjrF1LPLpkrUB9SIgnK35F6rMNztd+P4fuqJvofICsE0Y0Lg7sAAAAASUVORK5CYII="
+       id="image7153"
+       x="293.1"
+       y="131.30089" />
     <text
        xml:space="preserve"
        style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:26.6667px;line-height:125%;font-family:Ubuntu;-inkscape-font-specification:'Ubuntu, Normal';text-align:end;letter-spacing:0px;word-spacing:0px;writing-mode:lr-tb;text-anchor:end;fill:#000000;fill-opacity:1;stroke:none;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1"
@@ -156,7 +165,7 @@
        y="77.2"
        id="text2035"
        inkscape:export-xdpi="92"
-       inkscape:export-ydpi="92"><tspan sodipodi:role="line" x="518.0" y="77.2" style="font-size:26.6667px;text-anchor:end;fill:#000000">AI Agent</tspan></text>
+       inkscape:export-ydpi="92"><tspan sodipodi:role="line" x="518.0" y="77.2" style="font-size:26.6667px;text-anchor:end;fill:#000000">odoo-ai AI Agent</tspan></text>
     <flowRoot
        xml:space="preserve"
        id="flowRoot844"
