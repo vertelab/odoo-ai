@@ -3450,7 +3450,7 @@ class AICoworker(models.Model):
         # Båda är READ-ONLY. Att lägga dem på alla är en tillgång, inte en
         # risk: de kan inte skriva, och svaret är alltid filtrerat på
         # användarens rättigheter (_resolve_visible_sources).
-        _KNOWLEDGE_TOOLS = ['okf_search', 'graph_query']
+        _KNOWLEDGE_TOOLS = ['okf_search', 'okf_query', 'graph_query']
         _adopt('agent_odoo_business', _KNOWLEDGE_TOOLS)
         _adopt('agent_research', _KNOWLEDGE_TOOLS)
         _adopt('agent_news_watcher', _KNOWLEDGE_TOOLS)

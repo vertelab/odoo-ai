@@ -2204,6 +2204,91 @@ def builtin_tools() -> list[Tool]:
             source="odoo_model",
         ),
         Tool(
+            name="okf_query",
+            description=(
+                "Structured read of OKF concepts (ai.okf.concept): filter, "
+                "group, count, or find concepts pointing at a record. Use this "
+                "for questions that are NOT relevance search — stale concepts, "
+                "counts per type/status, concepts linked to a project. ALL "
+                "access goes through the ORM: ir.model.access, ir.rule, the "
+                "caller's own memory scopes and the source gate apply exactly "
+                "as in okf_search. Ownership is derived from the calling user "
+                "-- you cannot filter on it and you cannot pick another owner. "
+                "For meaning-based search use okf_search instead."),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["search", "count", "group", "pointing_to"],
+                        "default": "search",
+                        "description": (
+                            "search = filter + fields (source-gated); "
+                            "count = how many; group = aggregates per field "
+                            "(model + owner level); pointing_to = concepts "
+                            "whose okf_links point at a record."),
+                    },
+                    "filter": {
+                        "type": "array",
+                        "items": {"type": "array"},
+                        "description": (
+                            "Odoo domain, e.g. [[\"status\",\"=\",\"stable\"]]. "
+                            "Allowed fields: concept_key, scope, status, "
+                            "archived, stale_after, source_date, "
+                            "temporal_role, artifact_type_id, okf_tags, "
+                            "write_date, create_date, reviewed_at, "
+                            "source_ref, retention_purpose, retention_end. "
+                            "Owner fields are derived and rejected."),
+                    },
+                    "groupby": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "For mode=group: one or more of scope, status, "
+                            "artifact_type_id, okf_tags, temporal_role, "
+                            "archived, embedding_state, dirty, "
+                            "retention_purpose."),
+                    },
+                    "aggregates": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "For mode=group: __count (default) or "
+                            "id:count_distinct."),
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "For mode=search: which fields to return. "
+                            "Default: concept_key, title, summary, scope, "
+                            "status, artifact_type_id, source_ref, "
+                            "source_date, temporal_role, stale_after, "
+                            "archived, reviewed_at, write_date, create_date, "
+                            "okf_tags."),
+                    },
+                    "limit": {"type": "integer", "default": 100},
+                    "offset": {"type": "integer", "default": 0},
+                    "model": {
+                        "type": "string",
+                        "description": (
+                            "For mode=pointing_to: the model of the record, "
+                            "e.g. 'project.project'."),
+                    },
+                    "res_id": {
+                        "type": "integer",
+                        "description": (
+                            "For mode=pointing_to: the record id."),
+                    },
+                },
+                "required": [],
+            },
+            handler=_tool_okf_query,
+            risk_level="read_only",
+            source="odoo_model",
+            trust="tool",
+        ),
+        Tool(
             name="delegate_task",
             description=(
                 "Place an assignment with a colleague (ai.coworker) in your department. Use it when the task is outside your own ability but within your department (sideways) or below you (down) — e.g. an accounting coworker asking an operations coworker to check the logs. Delegation NEVER goes upward (that is escalation) or across departments. The assignment carries your trust level and is carried out by the colleague at their own pace (heartbeat); you get the answer from there. See the colleague catalog in the system prompt for valid recipients."
@@ -4104,6 +4189,49 @@ def _tool_okf_search(env, query='', scope='company', limit=10, period=''):
         return json.dumps(payload, default=str)
     except Exception as e:
         return json.dumps({"error": f"okf_search failed: {e}"})
+
+
+def _tool_okf_query(env, mode='search', filter=None, groupby=None,
+                    aggregates=None, fields=None, limit=100, offset=0,
+                    model=None, res_id=None):
+    """Strukturerad läsning av OKF-koncept genom ORM (okf-query).
+
+    All access är Odoos egen — `ir.model.access`, `ir.rule`, anroparens
+    minnes-scope och källgrinden. Verktyget har ingen `sudo()` och ingen
+    `cr.execute`: domänen byggs och skickas till ORM.
+
+    `filter` är en Odoo-domän (lista av tupler). Ägarkolumner avvisas —
+    ägarskapet härleds ur `_visible_owner_pairs()`.
+
+    Returnerar JSON. `access` i svaret säger vilken nivå som prövades:
+    "source" för search/pointing_to (källgrinden betald), "model" för
+    count/group (modell- och ägarnivå — källgrinden är N+1 och betalas inte).
+    """
+    import json as _json
+    from . import okf_query as _okf_query
+
+    if isinstance(filter, str):
+        # Tål en JSON-sträng (vissa agent-loopar serialiserar domäner).
+        try:
+            filter = _json.loads(filter)
+        except Exception:  # noqa: BLE001
+            return ToolError(
+                "filter must be a list of domain tuples",
+                parameter='filter',
+                expected='e.g. [["status", "=", "stable"]]',
+                actual=filter[:200],
+                tool_name='okf_query').to_json()
+    try:
+        return _okf_query.run(
+            env, mode=mode, filter=filter, groupby=groupby,
+            aggregates=aggregates, fields=fields, limit=limit,
+            offset=offset, model=model, res_id=res_id)
+    except Exception as e:  # noqa: BLE001
+        # AccessError ska bära vidare (nekandet ska synas, inte bli tomt).
+        from odoo.exceptions import AccessError as _AccessError
+        if isinstance(e, _AccessError):
+            raise
+        return _internal_error('okf_query', e).to_json()
 
 
 def _tool_read_okf_document(env, doc_path=''):

@@ -48,6 +48,7 @@ ai_agent_core/core/interrupt.py
 ai_agent_core/core/linear.py
 ai_agent_core/core/loop.py
 ai_agent_core/core/okf_notify_listener.py
+ai_agent_core/core/okf_query.py
 ai_agent_core/core/okf_temporal.py
 ai_agent_core/core/permission.py
 ai_agent_core/core/provider.py
@@ -380,6 +381,7 @@ ai_agent_core/tests/test_okf_notify_trigger.py
 ai_agent_core/tests/test_okf_owner_action.py
 ai_agent_core/tests/test_okf_owner_scoping.py
 ai_agent_core/tests/test_okf_personal_budget_scope.py
+ai_agent_core/tests/test_okf_query.py
 ai_agent_core/tests/test_okf_search_no_silent_fallback.py
 ai_agent_core/tests/test_okf_stall_warning.py
 ai_agent_core/tests/test_okf_temporal_chain.py

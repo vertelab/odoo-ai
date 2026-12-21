@@ -50,6 +50,7 @@ from . import test_stream_teardown
 from . import test_planning_tools_state
 from . import test_classify_cache_weak
 from . import test_okf_visible_to
+from . import test_okf_query
 from . import test_lineage
 from . import test_odoo_model_tools
 from . import test_odoo_model_tools_scenarios
