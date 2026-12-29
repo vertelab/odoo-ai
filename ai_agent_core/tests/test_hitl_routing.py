@@ -191,3 +191,214 @@ class TestSkillsEndpoint(TransactionCase):
             [('name', '=', 'endpoint-test-skill')])
         self.assertEqual(len(found), 1)
         self.assertEqual(found.recipe_text, 'Gör så här.')
+
+
+# ---------------------------------------------------------------------------
+# Pausen får inte sväljas (hitl-paused-not-swallowed)
+# ---------------------------------------------------------------------------
+
+class _OneToolProvider:
+    """Provider som begär ETT verktyg i första rundan, sedan svarar."""
+
+    def __init__(self, tool_name):
+        self.tool_name = tool_name
+        self.rounds = 0
+
+    async def chat(self, **kwargs):
+        from odoo.addons.ai_agent_core.core.provider import (
+            ChatResponse, ToolCall)
+        self.rounds += 1
+        if self.rounds == 1:
+            return ChatResponse(
+                text='',
+                tool_calls=[ToolCall(id='c1', name=self.tool_name,
+                                     arguments={})],
+                input_tokens=1, output_tokens=1,
+                finish_reason='tool_calls')
+        return ChatResponse(text='klart', input_tokens=1, output_tokens=1,
+                            finish_reason='stop')
+
+    async def aclose(self):
+        return None
+
+
+def _paused_tool_loop(tool_name='odoo_write', risk_level='write'):
+    """AgentLoop i INTERACTIVE med ett skrivande verktyg."""
+    from odoo.addons.ai_agent_core.core.loop import (
+        AgentConfig, AgentLoop,
+    )
+    from odoo.addons.ai_agent_core.core.permission import (
+        PermissionEngine, PermissionMode,
+    )
+    from odoo.addons.ai_agent_core.core.tools import Tool, ToolRegistry
+
+    async def _handler(**kwargs):
+        return 'ok'
+
+    tool = Tool(
+        name=tool_name,
+        description='testverktyg',
+        parameters={'type': 'object', 'properties': {}},
+        handler=_handler,
+        risk_level=risk_level,
+    )
+    registry = ToolRegistry()
+    registry.register(tool)
+    loop = AgentLoop(
+        provider=_OneToolProvider(tool_name),
+        tools=registry,
+        config=AgentConfig(model='m', system_prompt='s', max_rounds=2),
+    )
+    loop.permissions = PermissionEngine(mode=PermissionMode.INTERACTIVE)
+    loop.interrupt_handler = OpenAIInterruptHandler()
+    return loop, tool
+
+
+def _run(coro):
+    """Kör en coroutine i en färsk event loop (testerna är synkrona)."""
+    import asyncio as _asyncio
+    l = _asyncio.new_event_loop()
+    try:
+        return l.run_until_complete(coro)
+    finally:
+        l.close()
+
+
+class TestPausedIsNotASwallowedError(TransactionCase):
+    """En paus från interrupt-hanteraren är kontrollflöde, inte ett kanalfel.
+
+    Före fixen fångade `_request_approval` AgentLoopPaused i en bred
+    `except Exception` (AgentLoopPaused ärver Exception) och gjorde pausen
+    till "Approval channel failed" → verktyget NEKADES utan att klienten
+    någonsin fick frågan. Dessa tester bevakar båda halvorna: pausen
+    propagerar, och ett riktigt fel nekar fortfarande.
+    """
+
+    def test_pause_propagates_from_request_approval(self):
+        """1.1: OpenAIInterruptHandler kastar AgentLoopPaused → propagerar."""
+        from odoo.addons.ai_agent_core.core.provider import ToolCall
+
+        loop, tool = _paused_tool_loop()
+        tc = ToolCall(id='c1', name='odoo_write', arguments={})
+        with self.assertRaises(AgentLoopPaused):
+            _run(loop._request_approval(tc, tool))
+
+    def test_other_error_still_denies(self):
+        """1.2: ett vanligt fel i hanteraren nekar (fail-closed)."""
+
+        class _Broken(OpenAIInterruptHandler):
+            async def approve_tool(self, tool_name, risk_level, arguments):
+                raise RuntimeError('kanal trasig')
+
+        from odoo.addons.ai_agent_core.core.provider import ToolCall
+
+        loop, tool = _paused_tool_loop()
+        loop.interrupt_handler = _Broken()
+        tc = ToolCall(id='c1', name='odoo_write', arguments={})
+        self.assertFalse(
+            _run(loop._request_approval(tc, tool)),
+            'Ett fel i hanteraren ska neka anropet (fail-closed)')
+
+    def test_pause_propagates_through_gate_needs_user(self):
+        """1.3: pausen propagerar genom `_gate_tool_calls` steg 2."""
+        from odoo.addons.ai_agent_core.core.provider import ToolCall
+
+        loop, _tool = _paused_tool_loop()
+        tc = ToolCall(id='c1', name='odoo_write', arguments={})
+        with self.assertRaises(AgentLoopPaused):
+            _run(loop._gate_tool_calls([tc]))
+        self.assertNotIn(
+            'c1', loop._denial_reasons,
+            'Pausen får inte registreras som ett nekande')
+
+    def test_pause_propagates_through_gate_escalation(self):
+        """1.3: pausen propagerar genom `_gate_tool_calls` steg 3."""
+        from odoo.addons.ai_agent_core.core.loop import (
+            AgentConfig, AgentLoop,
+        )
+        from odoo.addons.ai_agent_core.core.permission import (
+            PermissionEngine, PermissionMode,
+        )
+        from odoo.addons.ai_agent_core.core.provider import ToolCall
+        from odoo.addons.ai_agent_core.core.tools import Tool, ToolRegistry
+
+        async def _handler(**kwargs):
+            return 'ok'
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            name='odoo_write', description='t',
+            parameters={'type': 'object', 'properties': {}},
+            handler=_handler, risk_level='write'))
+        loop = AgentLoop(
+            provider=_OneToolProvider('odoo_write'),
+            tools=registry,
+            config=AgentConfig(model='m', system_prompt='s',
+                               max_rounds=2),
+        )
+        # AUTO: decision.needs_user är False → steg 3 (eskalering) är den
+        # väg som frågar hanteraren.
+        loop.permissions = PermissionEngine(mode=PermissionMode.AUTO)
+        loop.interrupt_handler = OpenAIInterruptHandler()
+        loop._untrusted_escalation = True
+
+        tc = ToolCall(id='c1', name='odoo_write', arguments={})
+        with self.assertRaises(AgentLoopPaused):
+            _run(loop._gate_tool_calls([tc]))
+
+    def test_pause_escapes_run_to_caller(self):
+        """1.3: pausen når anroparen ur `AgentLoop.run()`."""
+        loop, _tool = _paused_tool_loop()
+        with self.assertRaises(AgentLoopPaused):
+            _run(loop.run('hej', history=[]))
+
+
+class TestSyncPathSurfacesThePause(TransactionCase):
+    """3.2: en paus på /ai/openai/<id>/v1/chat/completions (sync) blir
+    tool_calls med request_hitl_approval — inte ett tyst nekande."""
+
+    def _coworker(self):
+        return self.env['ai.coworker'].create({
+            'name': 'HITL sync-test',
+            'status': 'active',
+            'orchestration_mode': 'single',
+        })
+
+    def test_sync_response_carries_request_hitl_approval(self):
+        import json as _json
+        from unittest.mock import patch
+        from odoo.addons.ai_agent_core.controllers.openai_api import (
+            AIOpenAPIController)
+        from odoo.addons.ai_agent_core.core.interrupt import (
+            OpenAIInterruptHandler)
+
+        # Samma paus som OpenAIInterruptHandler().approve_tool() kastar —
+        # byggs här direkt så testet inte är beroende av handlerns interna
+        # tool_call-id:n.
+        pause = None
+        try:
+            asyncio.run(
+                OpenAIInterruptHandler().approve_tool(
+                    'odoo_write', 'write', {'model': 'res.partner'}))
+        except AgentLoopPaused as exc:
+            pause = exc
+        self.assertIsNotNone(pause, 'approve_tool ska pausa loopen')
+
+        coworker = self._coworker()
+        controller = AIOpenAPIController()
+        with patch.object(type(coworker), 'run_with_history',
+                          side_effect=pause):
+            resp = controller._handle_sync(
+                coworker, prompt='skriv en note', system_prompt='',
+                model='test', temperature=0.0, max_tokens=100,
+                tools=[], estimated_tokens=10)
+
+        body = _json.loads(resp.get_data(as_text=True))
+        self.assertEqual(resp.status_code, 200)
+        choice = body['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        call = choice['message']['tool_calls'][0]
+        self.assertEqual(call['function']['name'],
+                         'request_hitl_approval')
+        args = _json.loads(call['function']['arguments'])
+        self.assertEqual(args['tool'], 'odoo_write')

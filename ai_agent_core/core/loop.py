@@ -36,6 +36,7 @@ from .permission import (
     RiskClass,
     classify as risk_classify,
 )
+from .interrupt import AgentLoopPaused
 from .trust import scan_untrusted, wrap_untrusted
 
 _logger = logging.getLogger(__name__)
@@ -965,6 +966,15 @@ class AgentLoop:
                 tool.risk_level if tool else "read_only",
                 tool_call.arguments,
             ))
+        except AgentLoopPaused:
+            # En paus är ett kontrollflöde, inte ett kanalfel. Den ska
+            # nå den anropare som äger kanalen (openai-controllern, som
+            # returnerar tool_calls till klienten) — inte bli ett tyst
+            # nekande. Den breda grenen nedan fångar annars undantaget
+            # (AgentLoopPaused ärver Exception) och gör pausen till
+            # "Approval channel failed" → verktyget nekas utan att
+            # klienten någonsin får frågan.
+            raise
         except Exception:
             _logger.exception(
                 "Approval channel failed for '%s' — denying (fail-closed)",
