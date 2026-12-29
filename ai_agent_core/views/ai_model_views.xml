@@ -280,6 +280,8 @@
                         <page string="Systemtoken" name="systemtoken">
                             <group string="Beräknad faktor">
                                 <field name="sys_multiplier"/>
+                                <field name="sys_multiplier_deviation"
+                                       invisible="not sys_multiplier_deviation"/>
                                 <field name="calibration_month"/>
                                 <field name="calibration_cost_per_1m"/>
                                 <field name="calibration_price"/>

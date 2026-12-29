@@ -325,3 +325,9 @@ from . import test_approval_cross_worker
 # avstängda, website_ai autoinstallerar och migrationen 18.0.2.0.125 arkiverar
 # de befintliga dubbletterna (arkivera, inte radera).
 from . import test_legacy_okf_indexer_duplicates
+
+# fix-systemtoken-factor: cronen skriver `sys_multiplier` (den är en lagrad
+# compute vars @api.depends inte innehåller kalibreringsfälten), avvikelsen
+# mellan lagrad faktor och underlag syns, och en modell utan pris (faktor 0.0)
+# vinner inte "billigaste modellen".
+from . import test_systemtoken_calibration

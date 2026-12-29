@@ -580,28 +580,35 @@ class TestModelSelection(TransactionCase):
     """
 
     def _cheapest_query(self):
-        return self.env['ai.model'].sudo().search([
-            ('active', '=', True),
-            ('status', '=', 'active'),
-        ], order='sys_multiplier asc, cost_input_1k asc, id asc', limit=1)
+        from odoo.addons.ai_agent_core.core.provider import (
+            cheapest_model_domain)
+        return self.env['ai.model'].sudo().search(
+            cheapest_model_domain(),
+            order='sys_multiplier asc, cost_input_1k asc, id asc', limit=1)
 
     def test_cheapest_model(self):
         from odoo.addons.ai_agent_core.core.provider import get_cheapest_model
         p = self.env['ai.provider'].create({
             'name': 'P', 'provider_type': 'custom', 'base_url': 'http://x/v1',
         })
+        # sys_multiplier är en lagrad compute sedan cafff7e5: sätts den i
+        # create() räknar compute:n om den ur priset — och utan pris blir den
+        # 0.0 för alla tre, vilket gör valet till ett id-val. Faktorn skrivs
+        # därför EFTER create, så testet prövar ordningen och inte
+        # kalibreringen (den har egna tester i test_systemtoken_calibration).
         expensive = self.env['ai.model'].create({
-            'name': 'frontier-models', 'provider': p.id,
-            'sys_multiplier': 6.0, 'status': 'active',
+            'name': 'frontier-models', 'provider': p.id, 'status': 'active',
         })
+        expensive.write({'sys_multiplier': 6.0})
         cheap = self.env['ai.model'].create({
-            'name': 'cheap', 'provider': p.id,
-            'sys_multiplier': 1.0, 'status': 'active',
+            'name': 'cheap', 'provider': p.id, 'status': 'active',
         })
-        self.env['ai.model'].create({
-            'name': 'inaktiv', 'provider': p.id,
-            'sys_multiplier': 0.1, 'status': 'active', 'active': False,
+        cheap.write({'sys_multiplier': 1.0})
+        inactive = self.env['ai.model'].create({
+            'name': 'inaktiv', 'provider': p.id, 'status': 'active',
+            'active': False,
         })
+        inactive.write({'sys_multiplier': 0.1})
         chosen = self._cheapest_query()
         self.assertEqual(chosen.id, cheap.id)
 
@@ -611,13 +618,15 @@ class TestModelSelection(TransactionCase):
             'name': 'P', 'provider_type': 'custom', 'base_url': 'http://x/v1',
         })
         a = self.env['ai.model'].create({
-            'name': 'a', 'provider': p.id, 'sys_multiplier': 1.0,
-            'cost_input_1k': 0.5, 'status': 'active',
+            'name': 'a', 'provider': p.id, 'cost_input_1k': 0.5,
+            'status': 'active',
         })
+        a.write({'sys_multiplier': 1.0})
         b = self.env['ai.model'].create({
-            'name': 'b', 'provider': p.id, 'sys_multiplier': 1.0,
-            'cost_input_1k': 0.1, 'status': 'active',
+            'name': 'b', 'provider': p.id, 'cost_input_1k': 0.1,
+            'status': 'active',
         })
+        b.write({'sys_multiplier': 1.0})
         chosen = self._cheapest_query()
         self.assertEqual(chosen.id, b.id)
 

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from psycopg2 import errors as pg_errors
 
 from odoo import models, fields, api, _
+from odoo.tools import sql
 from odoo.exceptions import AccessError, MissingError, ValidationError, UserError
 
 from ..fields.pg_vector import PgVector
@@ -52,7 +53,26 @@ class AIOkfConcept(models.Model):
         """
         res = super()._auto_init()
         self._create_okf_sql_functions()
-        self._create_okf_documents_view()
+        # Vyn refererar `ai_artifact_type` (LEFT JOIN) — en tabell som tillhör
+        # en ANNAN modell, registrerad före/efter denna beroende på
+        # importordningen i `models/__init__.py`. På en FÄRSK installation
+        # finns tabellen därför inte än när `_auto_init` körs för konceptet
+        # (mätt 2026-12-29, checkmodule --init):
+        #
+        #   create or replace view okf_documents ... LEFT JOIN ai_artifact_type
+        #   UndefinedTable: relation "ai_artifact_type" does not exist
+        #
+        # -> hela modulinladdningen föll (CRITICAL, registry kunde inte laddas).
+        # Ett uppgraderingsuppdrag (tabellen finns redan) såg aldrig felet,
+        # och en ren utvecklingsdag kunde därför gå sönder först vid nästa
+        # nyinstallation. Vänta tills hela registret är initierat: `post_init`
+        # körs i slutet av `registry.init_models` när ALLA tabeller finns.
+        if sql.table_exists(self.env.cr, 'ai_artifact_type'):
+            self._create_okf_documents_view()
+        else:
+            self.env.registry.post_init(
+                lambda env=self.env: env['ai.okf.concept']
+                ._create_okf_documents_view())
         return res
 
     @api.model

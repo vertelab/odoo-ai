@@ -8,6 +8,7 @@ from the provider API response and model name heuristics.
 
 import logging
 from odoo import models, fields, api
+from odoo.tools import float_round
 
 _logger = logging.getLogger(__name__)
 
@@ -246,6 +247,46 @@ class AIModel(models.Model):
             else:
                 r.sys_multiplier = cost_per_1m / price
 
+    @api.depends('sys_multiplier', 'calibration_cost_per_1m', 'calibration_price')
+    def _compute_sys_multiplier_deviation(self):
+        """Avviker den lagrade faktorn från sitt eget underlag?
+
+        Faktorn ska vara `calibration_cost_per_1m / calibration_price`. Är den
+        inte det är den inte en giltig siffra utan ett kvarglömt värde — och
+        debiteringsgrunden (`token_sys`) räknas med den.
+
+        Fyra fall, alla icke-avvikande: inget underlag än (`calibration_price`
+        är 0), modellen saknar pris (underlaget 0 och faktorn 0), priset saknas
+        men en faktor finns (faktorn ska vara 0.0 — en kvarvarande faktor är
+        en avvikelse), samt inom toleransen (1 %).
+
+        Toleransen rymmer avrundningen i `calibration_cost_per_1m`
+        (digits (16,6)); en faktor som är räknad i fel valuta (10x) eller som
+        står kvar på 1.0 faller utanför.
+        """
+        for r in self:
+            price = r.calibration_price or 0.0
+            cost = r.calibration_cost_per_1m or 0.0
+            factor = r.sys_multiplier or 0.0
+            if not price:
+                # Inget underlag än — inget att jämföra mot.
+                r.sys_multiplier_deviation = False
+                continue
+            expected = (cost / price) if cost else 0.0
+            if not expected:
+                # Modellen saknar pris: faktorn ska vara 0.0.
+                r.sys_multiplier_deviation = abs(factor) > 1e-9
+                continue
+            r.sys_multiplier_deviation = (
+                abs(factor - expected) > 0.01 * abs(expected))
+
+    sys_multiplier_deviation = fields.Boolean(
+        'Faktor avviker från underlaget',
+        compute='_compute_sys_multiplier_deviation', store=False,
+        help='True when the stored sys_multiplier differs from '
+             'calibration_cost_per_1m / calibration_price by more than 1 %. '
+             'Then the factor is a leftover, not a calculated value.')
+
     @api.model
     def _cron_recalculate_calibration(self):
         """Månadsvis omräkning av `sys_multiplier` (systemtoken-calibration D2).
@@ -253,6 +294,15 @@ class AIModel(models.Model):
         Körs vid månadsskifte så att en prisändring hos leverantören slår
         igenom i stället för att aldrig slå igenom. Idempotent: samma månad
         ger samma faktor.
+
+        Faktorn SKRIVS här. Den är en lagrad compute vars `@api.depends`
+        (`cost_input_1k`, `cost_output_1k`, `pricing_currency_id`) inte
+        innehåller kalibreringsfälten — så när priset står stilla triggar
+        skrivningen av `calibration_*` aldrig om compute:n, och modellen blir
+        kvar på sitt gamla värde (mätt i drift 2026-12-28: 30 av 32 modeller
+        stod på 1.0 medan underlaget var satt). Regeln för värdet är samma
+        som `_compute_sys_multiplier`: `kostnad_per_1M / pris`, och 0.0 när
+        priset saknas (med varning — att gissa ett pris vore värre).
 
         Faktorn fryses på varje session line vid skapande — rader från
         föregående månad behåller sin sats.
@@ -263,22 +313,59 @@ class AIModel(models.Model):
         price, w_in, w_out = self._calibration_params()
         models = self.search([])
         changed = 0
+        biggest = None
         for m in models:
-            before = m.sys_multiplier
+            before = m.sys_multiplier or 0.0
             # Samma datum för hela körningen — annars kan två modeller i
             # samma månad räknas med olika kurs om cronen går över midnatt.
             cost_per_1m = m._calibration_cost_per_1m(w_in, w_out, date=today)
+            if not price or not cost_per_1m:
+                new_factor = 0.0
+                _logger.warning(
+                    'sys_multiplier: %s — %s → faktor 0.0 '
+                    '(pris=%s, kostnad_per_1M=%s)',
+                    m.display_name or m.name,
+                    'systemtoken-priset är 0' if not price
+                    else 'modellen saknar pris (cost_input_1k=0, '
+                         'cost_output_1k=0)',
+                    price, cost_per_1m)
+            else:
+                new_factor = cost_per_1m / price
             m.write({
                 'calibration_month': month,
                 'calibration_price': price,
                 'calibration_cost_per_1m': cost_per_1m,
+                'sys_multiplier': new_factor,
             })
-            if abs((m.sys_multiplier or 0.0) - (before or 0.0)) > 1e-12:
+            # Faktorn lagras med 8 decimaler (`digits=(16, 8)`), så det är
+            # det avrundade värdet som går att jämföra — jämförs den råa
+            # kvoten mot det lagrade värdet blir varje omkörning en "ändring"
+            # (133.5/35 = 3.8142857142857145 mot lagrat 3.81428571), och
+            # loggen ljuger om att något ändrades varje natt.
+            stored = float_round(new_factor, precision_digits=8)
+            if abs(stored - before) > 1e-12:
                 changed += 1
+                delta = abs(stored - before)
+                if biggest is None or delta > biggest[0]:
+                    biggest = (delta, m.display_name or m.name, before,
+                               stored)
         _logger.info(
             'systemtoken-kalibrering %s: %d modeller omräknade, %d ändrade '
             '(pris=%s, w_in=%s, w_out=%s)',
             month, len(models), changed, price, w_in, w_out)
+        if biggest:
+            _logger.info(
+                'systemtoken-kalibrering %s: största ändring %s: %s → %s',
+                month, biggest[1], biggest[2], biggest[3])
+        # Räknat fält — ingen sökning (den skulle gå via en oöverblickbar
+        # fallback); filtret på 32 modeller är gratis.
+        deviations = models.filtered(lambda m: m.sys_multiplier_deviation)
+        if deviations:
+            _logger.warning(
+                'systemtoken-kalibrering %s: %d modeller avviker från sitt '
+                'underlag efter omräkningen (%s)',
+                month, len(deviations),
+                ', '.join(deviations.mapped('name')))
         return changed
 
     # Capabilities

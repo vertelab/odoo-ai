@@ -438,6 +438,7 @@ ai_agent_core/tests/test_stream_scope_bindings.py
 ai_agent_core/tests/test_stream_teardown.py
 ai_agent_core/tests/test_stream_turn_persist.py
 ai_agent_core/tests/test_structural_gates.py
+ai_agent_core/tests/test_systemtoken_calibration.py
 ai_agent_core/tests/test_task_requester_notification.py
 ai_agent_core/tests/test_token_totals.py
 ai_agent_core/tests/test_tool_access.py

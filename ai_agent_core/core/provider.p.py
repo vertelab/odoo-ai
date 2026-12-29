@@ -1659,11 +1659,32 @@ def get_default_model_name(env=None):
     return (model.api_name or model.name) if model else ''
 
 
+def cheapest_model_domain():
+    """Domänen för "billigaste aktiva modellen".
+
+    Egen funktion så att den går att pröva utan HTTP-request (samma skäl som
+    `TestModelSelection` i test_provider_resolution prövar frågan i stället för
+    `get_cheapest_model()`, som per konstruktion ger None utanför en request).
+    """
+    return [
+        ('active', '=', True),
+        ('status', '=', 'active'),
+        ('sys_multiplier', '>', 0),
+    ]
+
+
 def get_cheapest_model():
     """Billigaste aktiva modellen — datadrivet (bifrost-client-provisioning D5).
 
     Lägst sys_multiplier (Vertels kostnadsproxy), tie-break lägst
     cost_input_1k sedan id. Aldrig hårdkodad modellsträng.
+
+    En modell med faktor 0.0 är INTE billig — den saknar pris (formeln ger
+    0.0 för pris 0) och ger en debiteringsgrund på noll. Att välja den vore
+    värre än att välja en modell vars pris är känt, så filtret `> 0` ligger i
+    sökningen (ingen Python-loop, ingen `sorted()`). NULL (`sys_multiplier IS
+    NULL`, äldre record) faller bort av samma villkor — en inget-svar är inte
+    heller ett känt pris.
 
     Returns:
         ai.model record eller tom records
@@ -1673,10 +1694,9 @@ def get_cheapest_model():
 
         if not request:
             return None
-        return request.env['ai.model'].sudo().search([
-            ('active', '=', True),
-            ('status', '=', 'active'),
-        ], order='sys_multiplier asc, cost_input_1k asc, id asc', limit=1)
+        return request.env['ai.model'].sudo().search(
+            cheapest_model_domain(),
+            order='sys_multiplier asc, cost_input_1k asc, id asc', limit=1)
     except Exception:
         return None
 
