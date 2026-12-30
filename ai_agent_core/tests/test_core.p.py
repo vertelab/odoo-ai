@@ -976,6 +976,82 @@ class TestSystemtoken(unittest.TestCase):
         # Namnheuristiken ska inte finnas kvar någonstans.
         self.assertNotIn("_default_sys_multiplier", content)
 
+    def test_cron_writes_sys_multiplier_source(self):
+        """1.1/1.2/1.4: cronen SKRIVER faktorn, loggar ändringen, 0.0 utan pris.
+
+        Faktorn är en lagrad compute vars @api.depends inte innehåller
+        kalibreringsfälten — därför stod 30 av 32 modeller på 1,0 i drift
+        (mätt 2026-12-28) trots satt underlag.
+        """
+        import os
+        path = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'models', 'ai_model.py'))
+        with open(path) as f:
+            content = f.read()
+        start = content.index("def _cron_recalculate_calibration")
+        body = content[start:content.index("    # Capabilities", start)]
+        self.assertIn("'sys_multiplier': new_factor", body)
+        self.assertIn("new_factor = cost_per_1m / price", body)
+        # Utan pris/kostnad blir faktorn 0.0 — inte kvar på sitt gamla värde.
+        self.assertIn("new_factor = 0.0", body)
+        self.assertIn("_logger.warning", body)
+        # Loggen namnger modellen och både gammalt och nytt värde.
+        self.assertIn("biggest", body)
+        self.assertIn("before", body)
+        # Avvikelserna räknas efter skrivningen.
+        self.assertIn("sys_multiplier_deviation", body)
+
+    def test_sys_multiplier_depends_stays_on_price(self):
+        """1.3: @api.depends täcker priset — inte kalibreringsfälten.
+
+        Lades kalibreringsfälten in skulle cronens egen skrivning trigga om
+        compute:n (loop-risken).
+        """
+        import os
+        import re
+        path = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'models', 'ai_model.py'))
+        with open(path) as f:
+            content = f.read()
+        m = re.search(
+            r"@api\.depends\(([^)]*)\)\s*\n\s*def _compute_sys_multiplier",
+            content)
+        self.assertTrue(m, '_compute_sys_multiplier must keep @api.depends')
+        depends = m.group(1)
+        self.assertIn("'cost_input_1k'", depends)
+        self.assertIn("'cost_output_1k'", depends)
+        self.assertIn("'pricing_currency_id'", depends)
+        self.assertNotIn('calibration_', depends)
+
+    def test_sys_multiplier_deviation_source(self):
+        """2.1: avvikelsefältet är beräknat (ej lagrat) med 1 %-tolerans."""
+        import os
+        path = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'models', 'ai_model.py'))
+        with open(path) as f:
+            content = f.read()
+        self.assertIn("_compute_sys_multiplier_deviation", content)
+        self.assertIn("sys_multiplier_deviation = fields.Boolean", content)
+        self.assertIn("store=False", content)
+        self.assertIn("abs(factor - expected) > 0.01 * abs(expected)", content)
+
+    def test_cheapest_model_excludes_zero_factor_source(self):
+        """3.1: billigaste-modellen filtrerar bort faktor 0 (pris saknas)."""
+        import os
+        path = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'core', 'provider.py'))
+        with open(path) as f:
+            content = f.read()
+        self.assertIn("('sys_multiplier', '>', 0)", content)
+        self.assertIn("cheapest_model_domain", content)
+        start = content.index("def cheapest_model_domain")
+        body = content[start:content.index("except Exception:", start)]
+        self.assertIn("('active', '=', True)", body)
+        self.assertIn("('status', '=', 'active')", body)
+        # Tie-breaken ligger i sökordningen, inte i en Python-loop.
+        self.assertIn("order='sys_multiplier asc, cost_input_1k asc, id asc'",
+                      body)
+
     def test_token_sys_source(self):
         """T1.6: session line model source contains sys_multiplier and token_sys."""
         import os

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <!-- Cron: re-embedding av legacy-artefakter (ai-memory-pgvector T4.3).
+
+             Bakgrund: 6 ai.memory-artefakter skapades med FAISS-index före
+             pgvector-övergången. 3 av dem har `content`, 3 har varken
+             `content` eller `source_attachment_id` — deras enda kvarvarande
+             text ligger i FAISS-bloben. Utan denna cron blir de osökbara
+             när `faiss_search` slutar läsa FAISS.
+
+             cron.task, inte ir.cron: ett ir.cron som skrivs vid
+             modulladdning kan inte uppdateras medan jobbet kör, och
+             uppgraderingen faller på "Record cannot be modified right now".
+             Se data/cron_okf_process_uploads.xml.
+
+             Idempotent: hoppar över artefakter som redan har chunkar, så
+             den kan stå kvar med låg frekvens som säkerhetsnät.
+
+             2026-12-15 (cron-retire-dead-jobs): INGEN LEGACY-ARTEFAKT
+             KVAR ATT RE-EMBEDDA. Mätt i cron.task.log: result_count = 0 i
+             fem körningar i rad (2026-12-11→15, 962–2 158 ms per dygn).
+             ai.memory är pensionerad (material, inte inlärning — se
+             models/ai_memory.py:68) och den nya modellens saknade vektorer
+             fylls av ai_okf_backfill_embeddings. Posten behålls för manuell
+             körning (active=False) men körs inte på schema. -->
+        <record id="cron_task_cron_memory_reembed" model="cron.task">
+            <field name="name">Minne: re-embedda legacy-artefakter</field>
+            <field name="technical_name">ai_memory_reembed</field>
+            <field name="module">ai_agent_core</field>
+            <field name="model_name">ai.memory</field>
+            <field name="method_name">_cron_reembed_legacy</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="sequence">15</field>
+            <field name="active" eval="False"/>
+            <!-- cron_tick 18.0.2.6.0 (T/51526): en avstängd task måste säga
+                 varför (constraint på active + disabled_reason). Utan det
+                 här fältet faller modulladdningen på ParseError:
+                 'is switched off but has no reason given'. -->
+            <field name="disabled_reason">Retired legacy job: ai.memory is pensioned and the remaining legacy artefacts were re-embedded (cron.task.log: result_count = 0 in five consecutive runs, 2026-12-11 to 15). Missing vectors on the current model are filled by ai_okf_backfill_embeddings. Kept for manual runs only (cron-retire-dead-jobs).</field>
+        </record>
+    </data>
+</odoo>

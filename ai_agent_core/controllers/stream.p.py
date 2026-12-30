@@ -953,6 +953,7 @@ class AIStreamController(http.Controller):
                                 'description': _desc + '\n' + _meta,
                                 'model': (agent.model_id._get_api_name()
                                           if agent.model_id else model),
+                                'skills': agent.skill_ids,
                             })
                         else:
                             gen_agents.append({
@@ -960,6 +961,7 @@ class AIStreamController(http.Controller):
                                 'description': _meta,
                                 'model': (agent.model_id._get_api_name()
                                           if agent.model_id else model),
+                                'skills': agent.skill_ids,
                             })
                 # Resolve provider from quest's agent chain.
                 # Coworker = skal, agent = hjärna: en coworker utan agent
@@ -1158,13 +1160,27 @@ class AIStreamController(http.Controller):
                             # Build supervisor with streaming
                             specialists = []
                             for a in gen_agents:
+                                # 2026-12-21: specialisternas EGNA skills i
+                                # systemprompten. Samma mönster som chat-vägen
+                                # (ai_coworker.py force_agent). Utan detta fick
+                                # en delegerad specialist förälderns prompt men
+                                # inte sina egna recept — och domänskillen som
+                                # bara finns på agenten blev oanvändbar i Pi-vägen.
+                                _a_skills = a.get('skills')
+                                _a_prompt = system_prompt
+                                if _a_skills:
+                                    _a_prompt = (system_prompt or '') + (
+                                        '\n\n## Agent Skills\n' + '\n'.join(
+                                            f'### {s.name}\n'
+                                            f'{s.recipe_text or s.description or ""}'
+                                            for s in _a_skills))
                                 specialists.append(SpecialistAgent(
                                     name=a['name'],
                                     description=a['description'],
                                     loop=_make_loop(
                                         config=AgentConfig(
                                             model=a['model'],
-                                            system_prompt=system_prompt,
+                                            system_prompt=_a_prompt,
                                             # Härlett ur medarbetarens
                                             # max_iterations (fallback 8),
                                             # inte None — se gen_max_rounds
@@ -5191,7 +5207,11 @@ class AIOpenAIAPI(http.Controller):
         matched = [s for s in skill_recs
                    if s.id not in always_ids
                    and AIOpenAIAPI._skill_triggered(s, low)]
-        return always + matched if matched else skill_recs
+        # 2026-12-21: ingen träff → bara orchestration (always), INTE alla.
+        # Fallbacken `skill_recs` skickade 73 skills (~72 600 tokens) på varje
+        # prompt utan nyckelordsträff — pi:s 920k-promptar slog i VK-taket
+        # (20M tokens/min). En allmän prompt ska inte bära hela domänkatalogen.
+        return always + matched
 
     @staticmethod
     def _select_relevant_tools(messages, tools):
@@ -5291,6 +5311,13 @@ class AIOpenAIAPI(http.Controller):
         available = set(named.keys())
         # ALWAYS läggs till utanför regel-budgeten — de är få och skyddar Pi.
         selected = (BAS | ALWAYS) & available
+        # 2026-12-21: specialisternas delegeringsverktyg (call_specialist_*)
+        # MÅSTE alltid med — annars kan en supervisor aldrig delegera, och
+        # domänskills som bara finns på agenten blir oanvändbara i Pi-vägen.
+        # De registreras av _register_specialist_tools() och filtrerades
+        # tidigare bort av denna funktion (19/71 verktyg utan en enda
+        # call_specialist — delegering skedde aldrig, 0 träffar i loggen).
+        selected |= {n for n in available if n.startswith('call_specialist_')}
         base_count = len(selected)
 
         # Fyll på regel för regel tills regel-budgeten är nådd
