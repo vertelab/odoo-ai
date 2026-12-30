@@ -3440,7 +3440,7 @@ class AICoworker(models.Model):
         # Båda är READ-ONLY. Att lägga dem på alla är en tillgång, inte en
         # risk: de kan inte skriva, och svaret är alltid filtrerat på
         # användarens rättigheter (_resolve_visible_sources).
-        _KNOWLEDGE_TOOLS = ['okf_search', 'graph_query']
+        _KNOWLEDGE_TOOLS = ['okf_search', 'okf_query', 'graph_query']
         _adopt('agent_odoo_business', _KNOWLEDGE_TOOLS)
         _adopt('agent_research', _KNOWLEDGE_TOOLS)
         _adopt('agent_news_watcher', _KNOWLEDGE_TOOLS)
@@ -8535,7 +8535,10 @@ class AICoworker(models.Model):
                 _always_ids = {s.id for s in _always}
                 _matched = [s for s in skill_recs
                             if s.id not in _always_ids and _triggered(s)]
-                _chosen = _always + _matched if _matched else list(skill_recs)
+                # 2026-12-21: ingen träff → bara orchestration (always), inte alla.
+                # Samma fix som stream.py:5187 — fallbacken skickade hela
+                # domänkatalogen (~72 600 tok) på varje prompt utan nyckelordsträff.
+                _chosen = _always + _matched
                 # Räkna användning — billig direkt-UPDATE så att write_date
                 # inte churnar på varje körning (use_count är ren statistik).
                 #
