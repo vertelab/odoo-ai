@@ -130,6 +130,9 @@ from . import test_webui_token_usage
 from . import test_context_limits_and_titles
 from . import test_stream_keepalive
 from . import test_stream_scope_bindings
+# Specialist-skills i SSE-generatorn (session 31841: Cursor already closed).
+# Filen MÅSTE importeras här — annars körs den aldrig.
+from . import test_stream_specialist_skills_hoist
 from . import test_explicit_agent_tools
 from . import test_builtin_fallback_removal
 from . import test_record_context

@@ -435,6 +435,7 @@ ai_agent_core/tests/test_ssrf_guard.py
 ai_agent_core/tests/test_standing_rules.py
 ai_agent_core/tests/test_stream_keepalive.py
 ai_agent_core/tests/test_stream_scope_bindings.py
+ai_agent_core/tests/test_stream_specialist_skills_hoist.py
 ai_agent_core/tests/test_stream_teardown.py
 ai_agent_core/tests/test_stream_turn_persist.py
 ai_agent_core/tests/test_structural_gates.py

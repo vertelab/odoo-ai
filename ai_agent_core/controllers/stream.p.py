@@ -288,6 +288,35 @@ def _clean_machine(value):
     return value.strip().lower()[:64]
 
 
+def _hoist_agent_skills(skills):
+    """Frys en specialists skills till vanliga värden (SSE-hoist).
+
+    `agent.skill_ids` är en recordset bunden till request-cursorn. SSE-
+    generatorn kör EFTER request-teardown, så att läsa `s.name` på den där
+    kastar `InterfaceError: Cursor already closed` och hela turen svarar
+    "(inget svar)" (session 31841, 2027-01-01 08:44).
+
+    Extrahera namn + recept här, i request-fasen, och låt generatorn läsa
+    dictarna. En ren funktion (ingen env, ingen cursor, ingen ORM) så att
+    den kan testas direkt — se openspec/changes/stream-specialist-skills-hoist.
+
+    Args:
+        skills: recordset (eller lista) av `ai.skill`.
+
+    Returns:
+        lista av `{'name': str, 'recipe_text': str}` — tom lista om inga.
+    """
+    if not skills:
+        return []
+    return [
+        {
+            'name': s.name or '',
+            'recipe_text': s.recipe_text or s.description or '',
+        }
+        for s in skills
+    ]
+
+
 # ---------------------------------------------------------------------------
 # SSE Controller
 # ---------------------------------------------------------------------------
@@ -953,7 +982,10 @@ class AIStreamController(http.Controller):
                                 'description': _desc + '\n' + _meta,
                                 'model': (agent.model_id._get_api_name()
                                           if agent.model_id else model),
-                                'skills': agent.skill_ids,
+                                # Hoistad i request-fasen: generatorn kör efter
+                                # request-teardown och får inte läsa en
+                                # recordset (session 31841).
+                                'skills': _hoist_agent_skills(agent.skill_ids),
                             })
                         else:
                             gen_agents.append({
@@ -961,7 +993,7 @@ class AIStreamController(http.Controller):
                                 'description': _meta,
                                 'model': (agent.model_id._get_api_name()
                                           if agent.model_id else model),
-                                'skills': agent.skill_ids,
+                                'skills': _hoist_agent_skills(agent.skill_ids),
                             })
                 # Resolve provider from quest's agent chain.
                 # Coworker = skal, agent = hjärna: en coworker utan agent
@@ -1169,10 +1201,16 @@ class AIStreamController(http.Controller):
                                 _a_skills = a.get('skills')
                                 _a_prompt = system_prompt
                                 if _a_skills:
+                                    # `_a_skills` är redan hoistad i
+                                    # request-fasen (`_hoist_agent_skills`) —
+                                    # en lista av dictar, ingen recordset. Att
+                                    # läsa `s.name` på en recordset här kastar
+                                    # InterfaceError: Cursor already closed
+                                    # (session 31841).
                                     _a_prompt = (system_prompt or '') + (
                                         '\n\n## Agent Skills\n' + '\n'.join(
-                                            f'### {s.name}\n'
-                                            f'{s.recipe_text or s.description or ""}'
+                                            f'### {s["name"]}\n'
+                                            f'{s["recipe_text"]}'
                                             for s in _a_skills))
                                 specialists.append(SpecialistAgent(
                                     name=a['name'],
@@ -2259,8 +2297,10 @@ class AIStreamController(http.Controller):
                 quest = session.coworker_id
                 quest.total_input_tokens += booked_input
                 quest.total_output_tokens += booked_output
-                quest.total_sys_tokens += int(
-                    (booked_input + booked_output) * sys_mult)
+                # `total_sys_tokens` is a DERIVATIVE of the rows and must not
+                # be incremented (see ai_coworker.p.py). This write path forced
+                # an UPDATE on the ai_coworker row per answer and collided with
+                # the other agents' writes (serialization failure).
                 # Trigger cap check
                 if quest.monthly_cap_mtokens:
                     quest.check_cap()
